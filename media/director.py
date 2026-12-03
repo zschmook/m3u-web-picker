@@ -16,6 +16,7 @@ from .ffmpeg import executable as ffmpeg_executable
 from .ffmpeg import terminate
 
 
+ENABLED = False
 STREAM_PATH = "/director/stream.m3u8"
 PLAY_URL = "/guide/play/director/0.2"
 CHANNEL_NUMBER = "0.2"

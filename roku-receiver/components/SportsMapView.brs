@@ -1,5 +1,6 @@
 ' Scene integration stays separate from the guide and from the map component.
 sub initSportsMapView()
+    m.sportsMapEnabled = false
     m.activeView = "guide"
     m.returnToSportsMap = false
     m.mapLoading = false
@@ -7,8 +8,11 @@ sub initSportsMapView()
     m.mapGeneration = 0
     m.appHeader = m.top.findNode("appHeader")
     m.viewTabs = m.top.findNode("viewTabs")
-    m.viewTabs.labels = ["TV GUIDE", "SPORTS MAP"]
     m.sportsMap = m.top.findNode("sportsMap")
+    if not m.sportsMapEnabled then return
+
+    m.viewTabs.labels = ["TV GUIDE", "SPORTS MAP"]
+    m.viewTabs.visible = true
     m.viewTabs.observeField("selectedIndex", "onViewChanged")
     m.viewTabs.observeField("gridRequested", "focusActiveView")
     m.tabs.observeField("topRequested", "focusViewTabs")
@@ -20,7 +24,7 @@ sub initSportsMapView()
 end sub
 
 sub onViewChanged()
-    if m.playing then return
+    if not m.sportsMapEnabled or m.playing then return
     if m.viewTabs.selectedIndex = 1
         m.activeView = "map"
         m.panel.visible = false
@@ -56,7 +60,7 @@ sub focusActiveView()
 end sub
 
 sub refreshSportsMap()
-    if m.server = "" or m.mapLoading or m.playing or m.activeView <> "map" then return
+    if not m.sportsMapEnabled or m.server = "" or m.mapLoading or m.playing or m.activeView <> "map" then return
     m.mapLoading = true
     if not m.mapHasData then m.sportsMap.status = "Loading generated sports channels..."
     requestApi("/api/roku/sports-map", "GET", {}, "sports_map", m.mapGeneration)

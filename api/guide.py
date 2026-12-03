@@ -86,6 +86,8 @@ def _resolve_guide_play_target(play_url: str) -> str:
         try: return custom_channels.local_url(custom.group(1))
         except ValueError: return ''
     if value == director.PLAY_URL:
+        if not director.ENABLED:
+            return ""
         settings = load_settings()
         return f"http://127.0.0.1:{settings.port}{director.STREAM_PATH}"
     manual = re.fullmatch(r"/guide/play/manual/([^/]+)", value)
@@ -213,7 +215,8 @@ def register_guide_routes(app):
                 core.COMBINED_EPG_PATH,
                 timezone_name=str(sports_settings.get("timezone", "America/New_York")),
             )
-        items = [director.guide_item(), *items]
+        if director.ENABLED:
+            items.insert(0, director.guide_item())
         commercial = commercials.guide_item()
         custom_items=custom_channels.guide_items()+movie_channels.guide_items()
         custom_position=custom_channel_insert_position(items)

@@ -37,20 +37,20 @@ class GitHub:
 
 
 def numbered_tags(refs):
-    return [(int(match[1]), ref) for ref in refs
-            if (match := re.fullmatch(r"refs/tags/v(\d+)", ref["ref"]))]
+    return [((int(match[1]), int(match[2] or 0)), ref) for ref in refs
+            if (match := re.fullmatch(r"refs/tags/v(\d+)(?:\.(\d+))?", ref["ref"]))]
 
 
 def reserve_tag(api, sha):
     for _ in range(20):
         tags = numbered_tags(api.request("git/matching-refs/tags/v"))
-        for number, ref in sorted(tags, reverse=True, key=lambda item: item[0]):
+        for _, ref in sorted(tags, reverse=True, key=lambda item: item[0]):
             target = ref["object"]
             while target["type"] == "tag":
                 target = api.request(f"git/tags/{target['sha']}")["object"]
             if target["sha"] == sha:
-                return f"v{number}"
-        tag = f"v{max((number for number, _ in tags), default=31) + 1}"
+                return ref["ref"].removeprefix("refs/tags/")
+        tag = f"v{max((version[0] for version, _ in tags), default=31) + 1}"
         try:
             api.request("git/refs", {"ref": f"refs/tags/{tag}", "sha": sha})
             return tag

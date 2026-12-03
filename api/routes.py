@@ -10,6 +10,8 @@ into a monolith.
 # module cache means that patch still reaches the shared media.ffmpeg helper.
 import shutil  # noqa: F401
 
+from media import director
+
 from .epg import register_epg_routes
 from .dvr import register_dvr_routes
 from .event_images import register_event_image_routes
@@ -47,7 +49,8 @@ def register_routes(app):
     register_epg_routes(app)
     register_group_routes(app)
     register_sports_routes(app)
-    register_remote_routes(app)
+    if director.ENABLED:
+        register_remote_routes(app)
     register_guide_routes(app)
     register_roku_app_routes(app)
     register_dvr_routes(app)

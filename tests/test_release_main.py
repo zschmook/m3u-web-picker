@@ -27,6 +27,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(reserve_tag(api, "new"), "v32")
         self.assertEqual(api.request.call_count, 2)
 
+    def test_pre_reserved_patch_tag_is_reused(self):
+        api = Mock()
+        api.request.return_value = [ref(50, "prior"), ref("50.1", "hotfix")]
+        self.assertEqual(reserve_tag(api, "hotfix"), "v50.1")
+        api.request.assert_called_once_with("git/matching-refs/tags/v")
+
+    def test_regular_release_after_hotfix_increments_the_major_number(self):
+        api = Mock()
+        api.request.side_effect = [[ref(50, "prior"), ref("50.1", "hotfix")], {}]
+        self.assertEqual(reserve_tag(api, "new"), "v51")
+
     def test_concurrent_push_gets_next_number(self):
         api = Mock()
         collision = HTTPError("", 422, "conflict", {}, None)

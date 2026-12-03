@@ -9,7 +9,7 @@ The app runs in Docker on Windows, macOS, and Linux. Start with a [packaged inst
 ## What it does
 
 - **Channels and guide:** load an M3U URL/file or Xtream provider, choose and reorder channels, and combine provider XMLTV with optional public guide sources.
-- **Sports Automation:** follow teams and leagues, generate temporary event channels, browse the sports map, and try ordered fallback providers when the primary provider has no usable feed.
+- **Sports Automation:** follow teams and leagues, generate temporary event channels, and try ordered fallback providers when the primary provider has no usable feed.
 - **Browser playback:** watch live TV, use Picture-in-Picture, or listen to an audio-only stream. Android phones can hand playback to VLC.
 - **DVR:** record a program or series, browse completed recordings, and optionally remove commercials and convert recordings to H.265/MKV.
 - **TV devices:** browse the native Roku guide, send playback from the browser to Roku or Google Cast, or use the virtual HDHomeRun interface with compatible clients.
@@ -112,7 +112,6 @@ Use the app's **Outputs** controls to copy complete URLs for your host. The main
 | Combined XMLTV guide | `/epg/epg.xml` | Guide data |
 | Sports XMLTV guide | `/epg/sports.xml` | Guide data |
 | Browser TV Guide | `/guide` | Browse and play channels |
-| Channel 0.2 phone remote | `/remote` | Control the shared remote channel |
 | Current Roku app ZIP | `/roku/app.zip` | Download the TV app |
 
 For example, a LAN client's combined guide URL is `http://<your-host-IP>:9999/epg/epg.xml`. Provider XMLTV remains authoritative; additional public country feeds fill uncovered guide windows.
@@ -131,9 +130,7 @@ Android phones show **Play on this phone → VLC / Browser**. Install VLC to use
 
 Use **Settings → Devices → Discover Rokus** to find and save playback targets, or **Add by IP address** when automatic discovery is unavailable. Use the TV Guide's **Stream → Roku / Cast** controls to send a channel to a TV. Multiple Roku devices can be saved, and Devices shows their saved count and remote playback status. Receivers must be able to reach the Picker host's advertised LAN address.
 
-The **Remote** page controls virtual channel **0.2**. Tune a browser or Roku to that output once, then use your phone to switch among enabled channels and playable sports feeds. The selector remuxes the chosen feed into a stable HLS output without re-encoding it.
-
-Remote phone access currently requires Tailscale. The Guide and Remote can be installed as separate PWAs from their HTTPS addresses. Do not expose M3U Web Picker directly to the internet: it does not provide a hardened public login boundary. A remote phone sending playback to a Roku acts as the controller; the Roku receives video from Picker on the home network.
+Remote phone access currently requires Tailscale. The Guide can be installed as a PWA from its HTTPS address. Do not expose M3U Web Picker directly to the internet: it does not provide a hardened public login boundary. A remote phone sending playback to a Roku acts as the controller; the Roku receives video from Picker on the home network.
 
 ## Roku app
 

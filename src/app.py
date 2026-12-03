@@ -15,6 +15,7 @@ import public_epg_compat
 from api import register_routes
 from api.hdhr_discovery import start_hdhr_discovery, stop_hdhr_discovery
 from core import DEV_PORT, PORT
+from media import director
 from settings import SETTINGS
 
 public_epg_compat.install(core)
@@ -38,6 +39,7 @@ def favicon():
 
 
 app.config["MAX_CONTENT_LENGTH"] = SETTINGS.max_upload_bytes
+app.config["SPORTS_MAP_ENABLED"] = False
 
 
 @app.after_request
@@ -96,7 +98,16 @@ def index():
 def guide():
     if _onboarding_initial_refresh_required():
         return redirect("/")
-    html = render_template("guide.html")
+    sports_map_enabled = app.config["SPORTS_MAP_ENABLED"]
+    html = render_template(
+        "guide.html", sports_map_enabled=sports_map_enabled, remote_channel_enabled=director.ENABLED,
+    )
+    sports_map_scripts = (
+        '<script src="/static/js/sports_tile_layout.js?v=sports-map-1"></script>\n'
+        '<script src="/static/js/sports_bubble_layout.js?v=sports-map-1"></script>\n'
+        '<script src="/static/js/guide_sports_map.js?v=sports-map-1"></script>\n'
+        '<script src="/static/js/guide_views.js?v=sports-map-1"></script>\n'
+    ) if sports_map_enabled else ""
     html = html.replace(
         "</head>",
         '<link rel="stylesheet" href="/static/css/guide_programmes.css?v=probe-retry-1">\n'
@@ -125,10 +136,7 @@ def guide():
         '<script src="/static/js/guide_roku_button.js?v=roku-button-2"></script>\n'
         '<script src="/static/js/ui_resilient_images.js?v=logo-registry-1"></script>\n'
         '<script src="/static/js/guide_back_button.js?v=guide-back-3"></script>\n'
-        '<script src="/static/js/sports_tile_layout.js?v=sports-map-1"></script>\n'
-        '<script src="/static/js/sports_bubble_layout.js?v=sports-map-1"></script>\n'
-        '<script src="/static/js/guide_sports_map.js?v=sports-map-1"></script>\n'
-        '<script src="/static/js/guide_views.js?v=sports-map-1"></script>\n</body>',
+        + sports_map_scripts + '</body>',
     )
 
 

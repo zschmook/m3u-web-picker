@@ -11,7 +11,7 @@
     <Group id="appHeader">
       <Poster uri="pkg:/images/icon.png" translation="[64, 44]" width="72" height="72" />
       <Label text="M3U TV" translation="[156, 44]" width="650" height="72" vertAlign="center" font="font:LargeBoldSystemFont" />
-      <GuideTabs id="viewTabs" translation="[1430, 52]" />
+      <GuideTabs id="viewTabs" visible="false" translation="[1430, 52]" />
     </Group>
     <Group id="guidePanel">
       <Label id="status" visible="false" translation="[64, 236]" width="1760" height="44" color="0x9eafc8ff" />

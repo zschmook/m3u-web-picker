@@ -62,6 +62,7 @@ def test_remote_channel_has_stable_playlist_and_guide_identity():
 def test_roku_uses_the_stable_channel_zero_two_playlist(monkeypatch, tmp_path):
     app = Flask(__name__)
     guide_api.register_guide_routes(app)
+    monkeypatch.setattr(director, "ENABLED", True)
     launched = []
     sent_home = []
     playlist = tmp_path / "stream.m3u8"

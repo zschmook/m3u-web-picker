@@ -436,7 +436,7 @@ sub showGuide()
     m.playerStatus.visible = false
     releasePlayback()
     m.appHeader.visible = true
-    if m.returnToSportsMap
+    if m.sportsMapEnabled and m.returnToSportsMap
         m.activeView = "map"
         m.viewTabs.selectedIndex = 1
         m.panel.visible = false
@@ -533,7 +533,9 @@ sub showOptions()
         end if
         buttons.push("TV Guide") : m.actions.push("guide")
     end if
-    buttons.push("Sports Map") : m.actions.push("sports_map")
+    if m.sportsMapEnabled
+        buttons.push("Sports Map") : m.actions.push("sports_map")
+    end if
     buttons.push("Refresh Guide") : m.actions.push("refresh")
     buttons.push("Change Server") : m.actions.push("server")
     buttons.push("Close") : m.actions.push("close")
@@ -552,7 +554,7 @@ sub onOptionsSelected(event as Object)
     else if action = "guide"
         m.returnToSportsMap = false
         showGuide()
-    else if action = "sports_map"
+    else if action = "sports_map" and m.sportsMapEnabled
         if m.playing
             m.returnToSportsMap = true
             showGuide()
