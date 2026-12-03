@@ -136,7 +136,7 @@ def status(db_path, data_dir, session=None):
             saved={**saved,'provider':activation['saved_provider'],'lan_subnets':activation['saved_lan_subnets']}
         return {'provider':saved['provider'],'protocol':'wireguard','lan_subnets':saved['lan_subnets'],
                 'configuration_present':present,'profile_id':identity if present else None,
-                'updated_at':saved.get('updated_at'),'activation':activation['status'],'vpn_runtime':activation,'providers':PROVIDERS,'requires_host_apply':True,
+                'updated_at':saved.get('updated_at'),'activation':activation['status'],'vpn_runtime':activation,'providers':PROVIDERS,'requires_host_apply':activation.get('mode')!='gateway',
                 'suggested_lan_subnet':detected or suggested_lan_subnet(host),
                 'lan_subnet_detection':'detected' if detected else 'estimated' if suggested_lan_subnet(host) else 'unavailable',
                 'temporary_upload':temporary_present,'configuration_saved':bool(activation.get('profile_saved')),

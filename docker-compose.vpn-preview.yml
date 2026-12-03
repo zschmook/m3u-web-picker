@@ -1,0 +1,91 @@
+# Overlay for docker-compose.setup.yml. All endpoints and credentials belong to 9998.
+name: m3u-picker-gateway-preview
+
+services:
+  setup:
+    container_name: m3u-picker-setup-gateway
+    ports: !reset []
+    environment:
+      M3U_VPN_GATEWAY_PREVIEW: "1"
+      M3U_VPN_PROTECTED_PROXY: http://tunnel:8888
+      M3U_VPN_DIRECT_PROXY: http://direct:8888
+      HTTP_PROXY: http://127.0.0.1:9997
+      HTTPS_PROXY: http://127.0.0.1:9997
+      http_proxy: http://127.0.0.1:9997
+      https_proxy: http://127.0.0.1:9997
+      NO_PROXY: 127.0.0.1,localhost,::1
+      no_proxy: 127.0.0.1,localhost,::1
+    volumes:
+      - vpn-preview-handoff:/picker-vpn
+    networks:
+      - picker
+
+  ingress:
+    image: m3u-picker-gateway-preview-setup
+    command: ["python", "-m", "tcp_relay", "9998", "setup", "9998"]
+    ports:
+      - "9998:9998"
+    networks:
+      front:
+        gw_priority: 1
+      picker:
+    restart: unless-stopped
+
+  direct:
+    build:
+      context: .
+      dockerfile: Dockerfile.vpn-gateway
+    networks:
+      wan:
+        gw_priority: 1
+      picker:
+    restart: unless-stopped
+
+  tunnel:
+    build:
+      context: .
+      dockerfile: Dockerfile.vpn-tunnel
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: '1'
+    networks:
+      wan:
+        gw_priority: 1
+      picker:
+    volumes:
+      - vpn-preview-profile:/gluetun
+      - vpn-preview-handoff:/picker-vpn
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      HEALTH_RESTART_VPN: 'on'
+      HTTPPROXY: 'on'
+      HTTPPROXY_LOG: 'off'
+      FIREWALL_OUTBOUND_SUBNETS: 172.30.249.0/24
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /picker-vpn/ready && test $$(($$(date +%s) - $$(stat -c %Y /picker-vpn/ready))) -lt 20"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  picker:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.249.0/24
+  wan: {}
+  front: {}
+
+volumes:
+  vpn-preview-profile:
+    name: m3u-picker-vpn-preview-9998-profile
+  vpn-preview-handoff:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,mode=0700

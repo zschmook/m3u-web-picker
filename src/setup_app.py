@@ -16,6 +16,7 @@ import jellyfin_cache
 import master_update_worker
 import sports
 import setup_wizard
+import vpn_gateway
 import vpn_runtime
 
 
@@ -147,6 +148,12 @@ def api_setup_choices():
             data.get("mode", ""),
         )
         state=setup_wizard.save_state({'vpn':{'requested':bool(data.get('vpn_requested')),'profile_id':test['profile_id'] if data.get('vpn_requested') else None}})
+        if vpn_gateway.instance():
+            if not data.get('vpn_requested'):
+                vpn_runtime.set_enabled(core.DB_PATH, False)
+            elif not vpn_runtime.healthy():
+                return jsonify(state=state, vpn={'requested':True,'status':'pending'}),202
+            return jsonify(state=state)
         if data.get('vpn_requested') and not vpn_runtime.required():
             activation=vpn_runtime.queue(core.DB_PATH,core.DATA_DIR,test['profile_id'],phase='setup')
             return jsonify(state=state,vpn=activation),202
@@ -165,6 +172,10 @@ def api_setup_vpn_intent():
     if not re.fullmatch('[a-f0-9]{32}',request.headers.get('X-VPN-Session','')):
         return jsonify(error='Reload setup before choosing a VPN.'),400
     enabled=_json().get('enabled') is True
+    if vpn_gateway.instance():
+        setup_wizard.save_state({'vpn':{'requested':enabled}})
+        vpn_runtime.set_enabled(core.DB_PATH, enabled)
+        return jsonify(enabled=enabled)
     if not enabled and vpn_runtime.read(core.DB_PATH).get('status')=='applying':
         return jsonify(error='Wait for the current VPN handoff to finish.'),409
     setup_wizard.save_state({'vpn':{'requested':enabled}})

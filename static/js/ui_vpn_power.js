@@ -13,7 +13,8 @@
     const switching = ['pending', 'applying'].includes(vpn?.control_status);
     const active = !stale && !switching && wanted && vpn?.network_protected && vpn?.app_vpn_active;
     const off = !stale && !switching && vpn && !wanted && !vpn.network_protected;
-    const label = active ? 'VPN connected' : off ? 'VPN off — normal internet' : stale ? 'VPN status unavailable' : switching ? 'Switching connection' : 'VPN enabled — disconnected';
+    const reconnecting = !stale && vpn?.mode === 'gateway' && wanted && !active;
+    const label = active ? 'VPN connected' : off ? 'VPN off — normal internet' : stale ? 'VPN status unavailable' : switching ? 'Switching connection' : reconnecting ? 'VPN reconnecting' : 'VPN enabled — disconnected';
     button.classList.toggle('is-active', Boolean(active));
     button.classList.toggle('is-warning', !active && !off);
     button.setAttribute('aria-pressed', String(wanted));
@@ -22,9 +23,9 @@
     button.disabled = !enabled || busy || stale || switching || !vpn?.control_available;
     if (message) {
       const ip = active ? vpn?.vpn_public_ip : '';
-      message.textContent = vpn?.control_error || ip || (switching ? 'Switching…' : '');
+      message.textContent = vpn?.control_error || ip || (switching ? 'Switching…' : reconnecting ? 'Reconnecting…' : '');
       message.classList.toggle('is-active', Boolean(ip) && !vpn?.control_error);
-      message.title = ip ? 'VPN public IP: ' + ip : message.textContent;
+      message.title = ip ? 'VPN public IP: ' + ip : reconnecting ? vpn?.gateway_error || message.textContent : message.textContent;
     }
   }
 
@@ -38,7 +39,7 @@
       render(vpn);
       const switching = ['pending', 'applying'].includes(vpn.control_status);
       const ready = !switching && (vpn.desired_on ? vpn.network_protected && vpn.app_vpn_active : !vpn.network_protected);
-      if (ready && (document.body.dataset.vpnRecovery || (previous && previous.network_protected !== vpn.network_protected))) window.location.reload();
+      if (vpn.mode !== 'gateway' && ready && (document.body.dataset.vpnRecovery || (previous && previous.network_protected !== vpn.network_protected))) window.location.reload();
       previous = vpn;
     } catch (_) {
       render(previous, true);

@@ -17,13 +17,19 @@ def _db(path):
 def create(path,data_dir,session=None):
  profile=vpn_config.status(path,data_dir,session)
  if not profile['configuration_present']:raise ValueError('Select a VPN configuration file before testing the connection.')
+ from vpn_gateway import instance
+ if instance():
+  from vpn_enrollment import available
+  if not profile['temporary_upload']:raise ValueError('Select a new WireGuard file to test it.')
+  if not available():raise ValueError('Gluetun is starting. Retry the VPN test in a moment.')
  settings={k:profile[k] for k in ['profile_id','provider','lan_subnets']}
  now=time.time();job=uuid.uuid4().hex
  with closing(_db(path)) as c:
   c.execute('BEGIN IMMEDIATE')
   busy=c.execute("SELECT id FROM vpn_connection_tests WHERE status IN ('pending','running') AND updated_at>?",(now-600,)).fetchone()
   if busy:raise ValueError('A VPN connection test is already queued or running.')
-  c.execute('INSERT INTO vpn_connection_tests VALUES(?,?,?,?,?,?,?,?)',(job,profile['profile_id'],json.dumps(settings),'pending','Waiting for the host helper',now,now,'{}'));c.commit()
+  stage='Waiting for Gluetun' if instance() else 'Waiting for the host helper'
+  c.execute('INSERT INTO vpn_connection_tests VALUES(?,?,?,?,?,?,?,?)',(job,profile['profile_id'],json.dumps(settings),'pending',stage,now,now,'{}'));c.commit()
  return latest(path,data_dir,session)
 
 def claim(path):
@@ -49,6 +55,11 @@ def latest(path,data_dir,session=None):
   row=c.execute('SELECT id,profile_id,status,stage,created_at,updated_at,results_json,settings_json FROM vpn_connection_tests ORDER BY created_at DESC LIMIT 1').fetchone()
   helper=c.execute('SELECT heartbeat FROM vpn_test_helper WHERE id=1').fetchone()
  import vpn_runtime
- result={'helper_available':bool(helper and time.time()-helper[0]<20),'test':None,'app_vpn_active':vpn_runtime.healthy()}
+ from vpn_gateway import instance
+ helper_available=bool(helper and time.time()-helper[0]<20)
+ if instance():
+  from vpn_enrollment import available
+  helper_available=available()
+ result={'helper_available':helper_available,'test':None,'app_vpn_active':vpn_runtime.healthy()}
  if row:result['test']={'id':row[0],'profile_id':row[1],'status':row[2],'stage':row[3],'created_at':datetime.fromtimestamp(row[4],timezone.utc).isoformat(),'updated_at':datetime.fromtimestamp(row[5],timezone.utc).isoformat(),'results':json.loads(row[6]),'profile_changed':row[1]!=profile['profile_id'] or sorted(json.loads(row[7])['lan_subnets'])!=sorted(profile['lan_subnets'])}
  return result

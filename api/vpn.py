@@ -4,6 +4,7 @@ import vpn_config
 import vpn_testing
 import re
 import vpn_runtime
+import vpn_gateway
 from .http import no_cache
 
 def register_vpn_routes(app):
@@ -18,7 +19,10 @@ def register_vpn_routes(app):
             return no_cache(jsonify(error='Confirm whether playback may be interrupted.')),409
         if switching and not data.get('allow_interrupt',False):
             current=activity()
-            if current['active_streams'] or current['active_sessions']:
+            if vpn_gateway.instance():
+                import dvr
+                current['active_recordings'] = dvr.active_recording_count()
+            if current['active_streams'] or current['active_sessions'] or current.get('active_recordings'):
                 return no_cache(jsonify(error='Playback is active. Switching the connection briefly interrupts streams. Continue?',confirmation_required=True,**current)),409
     @app.get('/api/vpn-state')
     def vpn_runtime_status():
@@ -45,7 +49,9 @@ def register_vpn_routes(app):
             return no_cache(jsonify(error='Change VPN settings from this app.')),403
         data=request.get_json(silent=True) or {}
         current=vpn_runtime.read(core.DB_PATH)
-        switching=bool(current.get('persistent') or current.get('profile_saved')) and ((data.get('enabled') is True and not vpn_runtime.feature_enabled(current) and not vpn_runtime.required()) or (data.get('enabled') is False and vpn_runtime.required()))
+        gateway=vpn_gateway.instance()
+        configured=gateway.profile_available if gateway else bool(current.get('persistent') or current.get('profile_saved'))
+        switching=configured and ((data.get('enabled') is True and not vpn_runtime.feature_enabled(current) and not vpn_runtime.required()) or (data.get('enabled') is False and vpn_runtime.required()))
         confirmation=confirm_interruption(data,switching)
         if confirmation:return confirmation
         try: result=vpn_runtime.set_enabled(core.DB_PATH,data.get('enabled'),data.get('allow_interrupt',False))

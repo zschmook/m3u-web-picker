@@ -5,6 +5,7 @@ from urllib.parse import urljoin,urlsplit
 from pathlib import PurePosixPath
 from flask import Response,request,stream_with_context
 import vpn_runtime
+import vpn_gateway
 import stream_monitor
 import network_config
 _KEY=secrets.token_bytes(32);_TARGETS=OrderedDict();_LOCK=threading.RLock();_TTL=21600
@@ -51,7 +52,7 @@ def response_for(target,root=None):
   if request.headers.get(name):headers[name]=request.headers[name]
  upstream=None
  try:
-  opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  opener=urllib.request.build_opener() if vpn_gateway.enabled() else urllib.request.build_opener(urllib.request.ProxyHandler({}))
   upstream=opener.open(urllib.request.Request(target,headers=headers,method=request.method),timeout=20)
   content=upstream.headers.get('Content-Type','application/octet-stream')
   if request.method=='HEAD':

@@ -396,6 +396,11 @@ def has_enabled_series_rules(db_path: Path | str) -> bool:
         conn.close()
 
 
+def active_recording_count() -> int:
+    with _ACTIVE_LOCK:
+        return len(_ACTIVE)
+
+
 def state(db_path: Path | str) -> dict[str, Any]:
     items = [
         item for item in list_recordings(db_path)

@@ -2,6 +2,18 @@
 
 Development targets: port **9998** (`m3u-picker-setup`) and explicitly selected port **9999** (`m3u-picker`). Each host worker validates the selected instance and uses a separate deployment graph.
 
+## Fixed-network VPN preview on 9998
+
+The `docker-compose.vpn-preview.yml` overlay publishes Picker on 9998 and includes Gluetun in the default stack. The profile receiver is ready even when no WireGuard profile was selected in the setup wizard. With VPN routing off, Picker uses its direct proxy. With VPN routing on, it uses the private Gluetun proxy and blocks protected requests if that route is unavailable. Gluetun handles tunnel reconnection independently, and Picker's worker checks the verified route every 15 seconds while healthy. Checks back off to at most 60 seconds during an outage.
+
+To start a fresh preview, first ensure port 9998 is available. To preserve an existing preview's data, add a Compose overlay that maps the setup volume names to its existing preview volumes. The preview supports web and media traffic over HTTP and HTTPS. Test LAN discovery, Roku, DVR, and provider refreshes with a real profile before using this layout in production.
+
+```powershell
+docker compose -f docker-compose.setup.yml -f docker-compose.vpn-preview.yml up -d --build
+```
+
+Skip VPN in the wizard, then use **Settings → Network → Use a VPN** to add a distinct preview WireGuard peer. Picker passes the temporary profile through a shared memory volume. Gluetun saves it in its private volume only after Picker verifies the egress changed. The direct route stays available during the test, and the verified VPN route takes over when playback is idle. Turn VPN routing off before testing a replacement profile. `/api/vpn-state` reports profile receiver readiness separately from the tunnel's verified status.
+
 After a connection test passes, the host worker saves the verified WireGuard profile in a private Docker volume, stores only its identity and public preferences in SQLite, and queues activation. The connection manager consumes that handoff and verifies actual Picker egress before reporting a connected VPN. Unverified uploads remain in temporary memory. A saved verified profile can be used after the temporary copy expires or the app restarts. A passing result alone does not mean the app is connected; activation can still fail and protected provider traffic remains blocked in that case.
 
 The native installer now bundles and supervises both host workers for production, starts them automatically, and registers current-user startup. No separately installed Python or manual worker commands are needed for packaged installs. It verifies both heartbeats before opening the app. See [bundled helper details](../installer/docker/README.md#bundled-vpn-helper) for platform startup behavior and diagnostics. Full fresh-machine/reboot/provider acceptance testing remains separate from the automated package and lifecycle checks.

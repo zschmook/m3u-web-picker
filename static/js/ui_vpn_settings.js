@@ -74,8 +74,9 @@
         const live=host.querySelector('[data-vpn-live]');runtime=state;
         if(!setupPage&&!preferenceBusy){draft.enabled=Boolean(state?.enabled);choice.checked=draft.enabled;fields.hidden=!draft.enabled;choice.disabled=['pending','applying'].includes(state?.control_status);}
         const switching=['pending','applying'].includes(state?.control_status);
-        live.hidden=!preferenceError&&!state?.configured&&!state?.control_error;
-        live.textContent=preferenceError||state?.control_error||(switching?'Switching connection…':state?.app_vpn_active?'VPN active for Picker'+(state.vpn_public_ip?' · '+state.vpn_public_ip:''):!state?.enabled?'VPN disabled in Settings. Normal internet is active.':!state?.desired_on?'VPN power is off. Normal internet is active.':'VPN unavailable. Protected playback is blocked.');
+        const waiting=state?.mode==='gateway'&&state.enabled&&!state.configured&&!state.desired_on;
+        live.hidden=!preferenceError&&!state?.configured&&!state?.control_error&&!waiting;
+        live.textContent=preferenceError||state?.control_error||(waiting?(state.profile_service_ready?'Gluetun is ready for a profile.':'Waiting for Gluetun.')+' Normal internet is active.':state?.gateway_activation_pending?'VPN verified. It will connect when playback is idle.':switching?'Switching connection…':state?.app_vpn_active?'VPN active for Picker'+(state.vpn_public_ip?' · '+state.vpn_public_ip:''):!state?.enabled?'VPN disabled in Settings. Normal internet is active.':!state?.desired_on?'VPN power is off. Normal internet is active.':'VPN unavailable. Protected playback is blocked.');
       };
       const labels={tunnel_healthy:'VPN tunnel',egress_changed:'VPN public IP',dns_resolved:'DNS resolution',internet_blocked_when_vpn_down:'Kill switch',lan_reachable:'LAN access',lan_reachable_when_vpn_down:'LAN access while VPN is down',tailscale_host_reachable:'Tailscale host access',tailscale_host_reachable_when_vpn_down:'Tailscale host access while VPN is down',tunnel_recovers:'VPN recovery'};
       const render=()=>{
@@ -89,7 +90,7 @@
         message.textContent=draft.error||(passed?(draft.test?.results?.configuration_saved?'VPN tests passed — configuration saved':'VPN tests passed'):running?(draft.test?.stage||'Uploading and testing VPN configuration…'):draft.test?.status==='failed'?'VPN tests failed. Check your configuration and try again.':runtime?.profile_saved?(runtime.app_vpn_active?'Verified VPN configuration saved and active.':'Verified VPN configuration saved.'):'Choose a WireGuard configuration file to test the VPN.');
         const next=document.getElementById('setupNext');if(next){const disabled=!window.vpnWizard.canContinue();next.dataset.modeDisabled=String(disabled);next.disabled=disabled;}
         results.replaceChildren();const note=document.createElement('p');note.className='vpn-help';
-        note.textContent='Tests run in an isolated tunnel. The app connects through the VPN after its tests pass and the saved configuration is applied.';results.append(note);
+        note.textContent=runtime?.mode==='gateway'?'Gluetun tests the profile while Picker keeps its normal connection. The VPN route activates when the test passes and playback is idle.':'Tests run in an isolated tunnel. The app connects through the VPN after its tests pass and the saved configuration is applied.';results.append(note);
         if(!helper&&running){const info=document.createElement('p');info.className='vpn-help';info.textContent='Waiting for the VPN test service to become available.';results.append(info);}
         if(draft.test?.results?.checks){const list=document.createElement('ul');for(const [key,label] of Object.entries(labels)){if(!(key in draft.test.results.checks))continue;const item=document.createElement('li'),marker=document.createElement('span'),passed=draft.test.results.checks[key]===true;marker.className=passed?'vpn-check-pass':'vpn-check-fail';marker.textContent=passed?'✓':'✕';marker.setAttribute('role','img');marker.setAttribute('aria-label',passed?'Passed':'Failed');item.append(marker,document.createTextNode(' '+label));list.append(item);}results.append(list);}
       };

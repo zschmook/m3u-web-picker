@@ -65,6 +65,26 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build and publish VPN direct proxy
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.vpn-gateway
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.tag }}-vpn-direct
+          cache-from: type=gha,scope=vpn-direct
+          cache-to: type=gha,mode=max,scope=vpn-direct
+      - name: Build and publish VPN tunnel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.vpn-tunnel
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.tag }}-vpn-tunnel
+          cache-from: type=gha,scope=vpn-tunnel
+          cache-to: type=gha,mode=max,scope=vpn-tunnel
       - name: Smoke test published image
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.tag }}
@@ -85,7 +105,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Verify image is public
+      - name: Verify release images are public
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -93,6 +113,8 @@ jobs:
           # A private package needs its visibility changed to Public first.
           # Never advertise a release that anonymous users cannot pull.
           python scripts/release_main.py verify
+          TAG="$TAG-vpn-direct" python scripts/release_main.py verify
+          TAG="$TAG-vpn-tunnel" python scripts/release_main.py verify
       - name: Upload assets to the reserved release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,8 @@
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tinyproxy \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '%s\n' 'Port 8888' 'Timeout 300' 'MaxClients 100' 'LogLevel Error' \
+        'ConnectPort 443' 'ConnectPort 8443' > /etc/tinyproxy/preview.conf
+USER nobody
+CMD ["tinyproxy", "-d", "-c", "/etc/tinyproxy/preview.conf"]

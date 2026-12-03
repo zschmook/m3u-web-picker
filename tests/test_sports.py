@@ -290,6 +290,17 @@ class SportsTests(unittest.TestCase):
                          [(r["channel_key"], r["assigned_number"]) for r in after])
         self.assertTrue(all(r["epg_programme"].get("_stream_candidates") for r in after))
 
+    def test_partial_scan_retains_published_rows_and_stream_candidates(self):
+        anchor = datetime(2026, 8, 2, 2, 30, tzinfo=ZoneInfo("America/New_York"))
+        sports.scan_channels(self.db_path, self.channels, now=anchor, trigger="test")
+        before = sports.generated_rows(self.db_path)
+        self.assertTrue(before)
+        sports.scan_channels(self.db_path, [], now=anchor, trigger="test", preserve_existing=True)
+        after = sports.generated_rows(self.db_path)
+        self.assertEqual([(r["channel_key"], r["assigned_number"]) for r in before],
+                         [(r["channel_key"], r["assigned_number"]) for r in after])
+        self.assertTrue(all(r["epg_programme"].get("_stream_candidates") for r in after))
+
     def test_fallback_provider_fills_event_missing_from_primary(self):
         primary = core.parse_m3u_text(
             """#EXTM3U

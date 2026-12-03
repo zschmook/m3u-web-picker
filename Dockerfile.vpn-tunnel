@@ -1,0 +1,3 @@
+FROM qmcgaw/gluetun@sha256:2733bb22b27e3efa7a9f2cef9057ec12791b8b225793fcd3dbfd0508404dfc25
+COPY --chmod=0444 scripts/gluetun_preview.sh /picker-gluetun.sh
+ENTRYPOINT ["/bin/sh", "/picker-gluetun.sh"]
