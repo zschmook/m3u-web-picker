@@ -228,7 +228,7 @@ docker compose up -d --build
 
 For source updates, run `git pull --ff-only origin main` followed by the same build command. Preserve GPU/discovery overrides and application data. Source setup helpers remain available in [scripts/docker-setup.sh](scripts/docker-setup.sh) and [scripts/docker-windows.sh](scripts/docker-windows.sh); they update/build the checkout rather than install the published image.
 
-The isolated setup stacks use port `9998` and separate data volumes; see [standalone wizard development](docs/STANDALONE-SETUP-WIZARD.md). They are separate from the normal port-`9999` installation.
+The [Compose folder](compose/) contains the isolated development and setup stacks for port `9998` and the optional HDHomeRun discovery override. See [standalone wizard development](docs/STANDALONE-SETUP-WIZARD.md) and the [VPN preview](docs/VPN-DEVELOPMENT.md) for launch commands.
 
 Run the full Python suite in a separate test image, which adds pinned development dependencies to the application and its FFmpeg tools:
 

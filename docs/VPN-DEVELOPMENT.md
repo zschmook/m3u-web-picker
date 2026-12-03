@@ -4,12 +4,12 @@ Development targets: port **9998** (`m3u-picker-setup`) and explicitly selected 
 
 ## Fixed-network VPN preview on 9998
 
-The `docker-compose.vpn-preview.yml` overlay publishes Picker on 9998 and includes Gluetun in the default stack. The profile receiver is ready even when no WireGuard profile was selected in the setup wizard. With VPN routing off, Picker uses its direct proxy. With VPN routing on, it uses the private Gluetun proxy and blocks protected requests if that route is unavailable. Gluetun handles tunnel reconnection independently, and Picker's worker checks the verified route every 15 seconds while healthy. Checks back off to at most 60 seconds during an outage.
+The `compose/docker-compose.vpn-preview.yml` overlay publishes Picker on 9998 and includes Gluetun in the default stack. The profile receiver is ready even when no WireGuard profile was selected in the setup wizard. With VPN routing off, Picker uses its direct proxy. With VPN routing on, it uses the private Gluetun proxy and blocks protected requests if that route is unavailable. Gluetun handles tunnel reconnection independently, and Picker's worker checks the verified route every 15 seconds while healthy. Checks back off to at most 60 seconds during an outage.
 
 To start a fresh preview, first ensure port 9998 is available. To preserve an existing preview's data, add a Compose overlay that maps the setup volume names to its existing preview volumes. The preview supports web and media traffic over HTTP and HTTPS. Test LAN discovery, Roku, DVR, and provider refreshes with a real profile before using this layout in production.
 
 ```powershell
-docker compose -f docker-compose.setup.yml -f docker-compose.vpn-preview.yml up -d --build
+docker compose --project-directory . -f compose/docker-compose.setup.yml -f compose/docker-compose.vpn-preview.yml up -d --build
 ```
 
 Skip VPN in the wizard, then use **Settings → Network → Use a VPN** to add a distinct preview WireGuard peer. Picker passes the temporary profile through a shared memory volume. Gluetun saves it in its private volume only after Picker verifies the egress changed. The direct route stays available during the test, and the verified VPN route takes over when playback is idle. Turn VPN routing off before testing a replacement profile. `/api/vpn-state` reports profile receiver readiness separately from the tunnel's verified status.

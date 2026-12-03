@@ -243,17 +243,20 @@ class CrossPlatformDockerInstallerTests(unittest.TestCase):
             self.assertFalse((install_dir / "runtime" / "saved.json").exists())
 
     def test_latest_release_pins_configuration_and_image_to_same_tag(self):
-        response = io.BytesIO(json.dumps({"tag_name": "v32"}).encode())
-        with patch.object(installer.urllib.request, "urlopen", return_value=response):
-            url, tag = installer.resolve_source("latest")
-        self.assertTrue(url.endswith("/zip/refs/tags/v32"))
-        self.assertEqual(tag, "v32")
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with patch.object(installer, "detect_lan_ipv4", return_value=""), \
-                    patch.object(installer, "default_dvr_dir", return_value=root / "recordings"):
-                installer.prepare_install_environment(root, tag)
-            self.assertIn("M3U_IMAGE=ghcr.io/zschmook/m3u-web-picker:v32", (root / ".env").read_text())
+        for release_tag in ("v32", "v50.1"):
+            with self.subTest(release_tag=release_tag):
+                response = io.BytesIO(json.dumps({"tag_name": release_tag}).encode())
+                with patch.object(installer.urllib.request, "urlopen", return_value=response):
+                    url, tag = installer.resolve_source("latest")
+                self.assertTrue(url.endswith(f"/zip/refs/tags/{release_tag}"))
+                self.assertEqual(tag, release_tag)
+                self.assertEqual(installer.resolve_source(release_tag), (url, tag))
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    with patch.object(installer, "detect_lan_ipv4", return_value=""), \
+                            patch.object(installer, "default_dvr_dir", return_value=root / "recordings"):
+                        installer.prepare_install_environment(root, tag)
+                    self.assertIn(f"M3U_IMAGE=ghcr.io/zschmook/m3u-web-picker:{tag}", (root / ".env").read_text())
 
     def test_failed_pull_preserves_existing_source_and_never_stops_container(self):
         with tempfile.TemporaryDirectory() as temporary:

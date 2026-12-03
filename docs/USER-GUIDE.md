@@ -286,16 +286,16 @@ To test the newer standalone wizard on port 9998 from Windows PowerShell:
 
 ```powershell
 Set-Location C:\m3u-web-picker
-docker compose -f docker-compose.setup.yml down -v
-docker compose -f docker-compose.setup.yml up -d --build setup
+docker compose --project-directory . -f compose/docker-compose.setup.yml down -v
+docker compose --project-directory . -f compose/docker-compose.setup.yml up -d --build setup
 ```
 
 To test the older in-app onboarding flow in a separate development stack:
 
 ```powershell
 Set-Location C:\m3u-web-picker
-docker compose -f docker-compose.dev.yml down -v
-docker compose -f docker-compose.dev.yml up -d --build
+docker compose --project-directory . -f compose/docker-compose.dev.yml down -v
+docker compose --project-directory . -f compose/docker-compose.dev.yml up -d --build
 ```
 
 Both Compose files use isolated named volumes and host port 9998. Do not run

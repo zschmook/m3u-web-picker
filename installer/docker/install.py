@@ -386,15 +386,16 @@ def wait_for_setup_page(seconds: int = 120) -> None:
 
 
 def resolve_source(source_ref: str) -> tuple[str, str]:
+    release_tag = r"v\d+(?:\.\d+)?"
     if source_ref == "latest":
         request = urllib.request.Request(
             f"https://api.github.com/repos/{REPOSITORY}/releases/latest",
             headers={"User-Agent": "M3U-Web-Picker-Installer"})
         with urllib.request.urlopen(request, timeout=30) as response:
             source_ref = json.load(response)["tag_name"]
-        if not re.fullmatch(r"v\d+", source_ref):
+        if not re.fullmatch(release_tag, source_ref):
             raise RuntimeError("The latest release does not have a supported version tag.")
-    is_release = bool(re.fullmatch(r"v\d+", source_ref))
+    is_release = bool(re.fullmatch(release_tag, source_ref))
     kind = "tags" if is_release else "heads"
     return (f"https://codeload.github.com/{REPOSITORY}/zip/refs/{kind}/{source_ref}",
             source_ref if is_release else "latest")

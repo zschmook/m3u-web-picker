@@ -27,7 +27,7 @@ class PackagedVpnHelperTests(unittest.TestCase):
         (self.root/'docker-compose.release.yml').write_text('services: {}')
         self.docker=self.root/'docker';self.docker.write_text('')
         helper.write_json(helper.directory(self.root)/'config.json',{'root':str(self.root.resolve()),'port':9999,
-            'image':'ghcr.io/zschmook/m3u-web-picker:v44','docker':str(self.docker),'launcher':['/helper with spaces']})
+            'image':'ghcr.io/zschmook/m3u-web-picker:v50.1','docker':str(self.docker),'launcher':['/helper with spaces']})
 
     def test_private_configuration_accepts_only_installed_production_release(self):
         self.assertEqual(helper.read_configuration(self.root)['port'],9999)

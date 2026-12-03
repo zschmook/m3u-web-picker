@@ -54,7 +54,7 @@ class StandaloneSetupWizardTests(unittest.TestCase):
             setup_wizard.normalize_host_path("C:/", label="DVR")
 
     def test_setup_compose_isolated_from_live_runtime(self):
-        compose = (ROOT / "docker-compose.setup.yml").read_text(encoding="utf-8")
+        compose = (ROOT / "compose" / "docker-compose.setup.yml").read_text(encoding="utf-8")
         self.assertIn('"9998:9998"', compose)
         self.assertIn("m3u-picker-setup-data", compose)
         self.assertIn("src.setup_runtime:application", compose)

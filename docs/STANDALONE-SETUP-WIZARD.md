@@ -6,7 +6,7 @@ first-run experience on port `9999`.
 
 ## What works now
 
-`docker-compose.setup.yml` starts an isolated copy of M3U Web Picker on port
+`compose/docker-compose.setup.yml` starts an isolated copy of M3U Web Picker on port
 `9998`. It has separate named volumes for application data, generated output,
 DVR recordings, Jellyfin cache data, and backups. It does not mount the live
 application's data and does not receive the Docker socket.
@@ -81,8 +81,8 @@ Run these commands from Windows PowerShell:
 
 ```powershell
 Set-Location C:\m3u-web-picker
-docker compose -f docker-compose.setup.yml down -v
-docker compose -f docker-compose.setup.yml up -d --build setup
+docker compose --project-directory . -f compose/docker-compose.setup.yml down -v
+docker compose --project-directory . -f compose/docker-compose.setup.yml up -d --build setup
 ```
 
 Open `http://localhost:9998` on the Docker host, or use that host's LAN address

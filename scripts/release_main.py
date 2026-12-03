@@ -106,7 +106,7 @@ def upload_assets(api, tag, sha, root=None):
     root = Path(root) if root is not None else Path(__file__).resolve().parents[1]
     files = {"docker-compose.release.yml": "docker-compose.release.yml",
         "docker-compose.gpu.yml": "docker-compose.gpu.yml",
-        "docker-compose.discovery.yml": "docker-compose.discovery.yml",
+        "compose/docker-compose.discovery.yml": "docker-compose.discovery.yml",
         ".env.example": "default.env.example"}
     # Read all files before modifying the release; retry skips identical uploads.
     payloads = [(name, (root / source).read_bytes()) for source, name in files.items()]
