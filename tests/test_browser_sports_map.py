@@ -58,12 +58,15 @@ class BrowserSportsMapTests(unittest.TestCase):
 
     def test_stable_paths_work_for_existing_hls_destinations(self):
         rows = [dict(tvg_id=self.identity, assigned_number=7200)]
+        targets = ['http://provider.invalid/feed', 'http://backup.invalid/feed']
         with patch.object(guide.sports, 'generated_rows', return_value=rows), \
-                patch.object(guide.sports, 'generated_stream_target', return_value='http://provider.invalid/feed'), \
+                patch.object(guide, 'generated_stream_candidates', return_value=targets) as candidates, \
+                patch.object(guide.availability, 'resolve', return_value=targets[0]), \
                 patch.object(guide.hls, 'start_session', return_value=SimpleNamespace(token='test-session')) as start:
             response = self.client.post('/api/guide/cast/start', json=dict(play_url=self.path))
         self.assertEqual(response.status_code, 200)
-        start.assert_called_once_with(['http://provider.invalid/feed'], on_target=None)
+        candidates.assert_called_once_with(guide.core.DB_PATH, 7200)
+        start.assert_called_once_with(targets, on_target=None)
         self.assertNotIn('provider.invalid', response.get_data(as_text=True))
 
     def test_malformed_ids_and_arbitrary_urls_cannot_resolve_streams(self):

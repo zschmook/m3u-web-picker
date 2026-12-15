@@ -204,6 +204,28 @@ class RokuAppTests(unittest.TestCase):
             self.assertEqual(warm.call_args.args[2], 6)
             self.assertFalse(response.json['can_pause'])
 
+    def test_generated_sports_playback_gives_relay_every_provider_candidate(self):
+        guide = roku_app.guide
+        identity = 'm3u-picker-sports-abc123'
+        rows = [dict(tvg_id=identity, assigned_number=900001)]
+        targets = ['http://primary.invalid/game', 'http://backup.invalid/game', 'http://third.invalid/game']
+        relay = SimpleNamespace(token='opaque', directory=Path('relay'), process=Mock())
+        with patch.object(self.channel_metadata, 'DB_PATH', Path('sports.db'), create=True), \
+                patch.object(self.channel_metadata, 'sports', guide.sports, create=True), \
+                patch.object(guide.sports, 'generated_rows', return_value=rows), \
+                patch.object(guide, 'generated_stream_candidates', return_value=targets) as candidates, \
+                patch('channel_availability.availability.resolve', return_value=targets[1]), \
+                patch.object(roku_app.hls, 'start_session', return_value=relay) as start, \
+                patch.object(roku_app.hls, 'wait_for_buffer', return_value=True):
+            response = self.client.post('/api/roku/playback',
+                json=dict(play_url='/guide/play/sports/3000', generated_id=identity))
+
+        self.assertEqual(response.status_code, 200)
+        candidates.assert_called_once_with(Path('sports.db'), 900001)
+        start.assert_called_once_with([targets[1], targets[0], targets[2]], on_target=None, read_ahead=False)
+        self.assertEqual(response.json['media_url'], 'http://localhost/guide/roku/opaque/stream.m3u8')
+        self.assertNotIn('.invalid', response.get_data(as_text=True))
+
     def test_buffer_failure_releases_reference_without_leaking_source(self):
         with patch.object(roku_app.guide, '_resolve_guide_hls_targets', return_value=(['http://private/password'], None)), \
                 patch.object(roku_app.hls, 'start_session', return_value=SimpleNamespace(token='opaque', directory=Path('relay'), process=Mock())), \

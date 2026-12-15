@@ -9,11 +9,12 @@ import movie_restart
 import roku_devices
 import sports
 import sports_map
+from channel_availability import availability
 from guide_epg import enrich_guide_channels
 from media import browser, director, hls
 from settings import load_settings
 from playback import roku
-from sports.generated import generated_publish_lock
+from sports.generated import generated_publish_lock, generated_stream_candidates
 from .http import json_error, no_cache
 from . import commercials
 from . import episode_test
@@ -96,16 +97,23 @@ def _resolve_guide_play_target(play_url: str) -> str:
     generated = re.fullmatch(r"/guide/play/sports/(\d+)", value)
     if generated:
         return sports.generated_stream_target(core.DB_PATH, int(generated.group(1)))
-    identity = value.removeprefix('/guide/play/sports/id/')
-    if value.startswith('/guide/play/sports/id/') and sports_map.ID_RE.fullmatch(identity):
+    if value.startswith('/guide/play/sports/id/'):
         # Numbers can be reused after a scan. Resolve the selected feed's stable
         # identity and its current stream together under the publication lock.
         with generated_publish_lock:
-            row = next((row for row in sports.generated_rows(core.DB_PATH)
-                        if row['tvg_id'] == identity), None)
-            if row:
-                return sports.generated_stream_target(core.DB_PATH, int(row['assigned_number']))
+            assigned_number = _guide_sports_identity_number(value)
+            if assigned_number is not None:
+                return sports.generated_stream_target(core.DB_PATH, assigned_number)
     return ""
+
+
+def _guide_sports_identity_number(value: str) -> int | None:
+    prefix = '/guide/play/sports/id/'
+    identity = value.removeprefix(prefix)
+    if not value.startswith(prefix) or not sports_map.ID_RE.fullmatch(identity):
+        return None
+    return next((int(row['assigned_number']) for row in sports.generated_rows(core.DB_PATH)
+                 if row['tvg_id'] == identity), None)
 
 
 def _resolve_guide_hls_targets(play_url: str):
@@ -120,6 +128,17 @@ def _resolve_guide_hls_targets(play_url: str):
             core.remember_manual_stream_target(token, target)
 
         return targets, remember
+    if value.startswith('/guide/play/sports/'):
+        slot = re.fullmatch(r'/guide/play/sports/(\d+)', value)
+        with generated_publish_lock:
+            assigned_number = int(slot.group(1)) if slot else _guide_sports_identity_number(value)
+            if assigned_number is None:
+                return [], None
+            targets = generated_stream_candidates(core.DB_PATH, assigned_number)
+        preferred = availability.resolve(targets)
+        if preferred:
+            targets = [preferred, *(target for target in targets if target != preferred)]
+        return targets, None
     target = _resolve_guide_play_target(play_url)
     return ([target] if target else []), None
 

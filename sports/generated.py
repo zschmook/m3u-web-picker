@@ -191,17 +191,23 @@ def move_generated_above(db_path: Path | str, minimum_start: int) -> int:
 
 def generated_stream_target(db_path: Path | str, assigned_number: int) -> str:
     """Resolve a generated slot to its current provider playback URL."""
+    from channel_availability import availability
+
+    return availability.resolve(generated_stream_candidates(db_path, assigned_number))
+
+
+def generated_stream_candidates(db_path: Path | str, assigned_number: int) -> list[str]:
+    """Return the enabled provider URLs for a generated slot in priority order."""
     _s.init_db(db_path, once=True)
     if not _s.get_settings(db_path).get("enabled"):
-        return ""
-    from channel_availability import availability
+        return []
     row = next((item for item in generated_rows(db_path)
                 if int(item["assigned_number"]) == int(assigned_number)), None)
     if not row:
-        return ""
+        return []
     import core
-    urls = core.enabled_sports_candidates(row) if Path(db_path) == Path(core.DB_PATH) else stream_candidates(row)
-    return availability.resolve(urls)
+
+    return core.enabled_sports_candidates(row) if Path(db_path) == Path(core.DB_PATH) else stream_candidates(row)
 
 
 def stream_candidates(row):
