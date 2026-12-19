@@ -31,9 +31,25 @@ class ThirdPartyNoticesTests(unittest.TestCase):
                     self.assertEqual(bundle.read(name), (folder / name).read_bytes())
                     self.assertGreater(len(bundle.read(name)), 10)
             for name in ('upstream/bootstrap-5.3.3.txt', 'upstream/popper-2.11.8.txt',
-                         'runtime/python-LICENSE.txt', 'python/http-ece-LICENSE.txt',
+                         'runtime/python-LICENSE.txt',
                          'common/GPL-2.txt', 'artwork/leagues-sources.json', 'build/ffmpeg-build.txt'):
                 self.assertIn(name, bundle.namelist())
+
+            http_ece = metadata.distribution('http-ece')
+            license_files = [
+                Path(http_ece.locate_file(path))
+                for path in http_ece.files or ()
+                if path.name.lower().startswith(('license', 'copying'))
+            ]
+            if not license_files and http_ece.version == '1.2.1':
+                license_files = [ROOT / 'static/licenses/upstream/http-ece-1.2.1.txt']
+            expected_licenses = {path.read_bytes() for path in license_files}
+            http_ece_notices = python[http_ece.metadata['Name'].lower()]['notices']
+            bundled_licenses = {
+                bundle.read(url.removeprefix('/static/licenses/generated/'))
+                for url in http_ece_notices
+            }
+            self.assertTrue(expected_licenses & bundled_licenses, 'The installed http-ece license is missing')
             self.assertNotIn('config.json', bundle.namelist())
             self.assertFalse(any(name.endswith(('.conf', '.db')) for name in bundle.namelist()))
         binaries = {row['name'].split(':')[0]: row for row in data['entries'] if row['group'] == 'Debian packages'}

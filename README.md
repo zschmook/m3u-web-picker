@@ -136,7 +136,7 @@ Remote phone access currently requires Tailscale. The Guide can be installed as 
 
 **M3U TV** brings the programme guide, channel logos, and sports badges to Android 6.0 or newer.
 
-1. Download the [M3U TV APK](https://github.com/zschmook/m3u-web-picker/releases/download/v53/M3U-TV-0.2.1.apk). You can also find it under **Settings → Overview → Outputs → Android APK Download**.
+1. Download the [M3U TV APK](https://github.com/zschmook/m3u-web-picker/releases/download/v54/M3U-TV-0.2.1.apk). You can also find it under **Settings → Overview → Outputs → Android APK Download**.
 2. Open the APK on your Android device. If Android prompts you, allow app installs for the browser or file manager you opened it from, then tap **Install**.
 3. Open **M3U TV**. Enter the same-network address of your Picker server, such as `http://192.168.1.10:9999`, and tap **Connect**.
 

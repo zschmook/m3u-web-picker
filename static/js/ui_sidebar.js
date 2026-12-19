@@ -156,7 +156,7 @@
         <div class="ui-overview-resource-links">
           <a href="/user-guide" target="_blank" rel="noopener">${icons.external}<span>User Guide</span></a>
           <a href="https://github.com/zschmook/m3u-web-picker" target="_blank" rel="noopener noreferrer">${icons.external}<span>GitHub</span></a>
-          <a href="https://github.com/zschmook/m3u-web-picker/releases/download/v53/M3U-TV-0.2.1.apk" target="_blank" rel="noopener noreferrer">${icons.external}<span>Android APK Download</span></a>
+          <a href="https://github.com/zschmook/m3u-web-picker/releases/download/v54/M3U-TV-0.2.1.apk" target="_blank" rel="noopener noreferrer">${icons.external}<span>Android APK Download</span></a>
         </div>
       </section>`;
     overview.appendChild(overviewGrid);
