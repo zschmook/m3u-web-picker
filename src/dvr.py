@@ -615,6 +615,67 @@ def create_series_rule(
         conn.close()
 
 
+def _series_skip_reason(
+    episode: tuple[str, int] | None,
+    known_episodes: set[str],
+    start: Any,
+    anchor: int | None,
+) -> str | None:
+    """Only use the time slot when the guide doesn't identify the episode."""
+    if episode is not None:
+        return "Skipped a duplicate episode." if episode[0] in known_episodes else None
+    if anchor is not None and _minute_distance(_start_minute_utc(start), anchor) > _SERIES_TIME_WINDOW_MINUTES:
+        return "Skipped a same-title rebroadcast outside the series time slot."
+    return None
+
+
+def _reconcile_series_history(
+    db_path: Path | str,
+    rules: list[dict[str, Any]],
+) -> tuple[set[str], dict[int, set[str]]]:
+    """Cancel scheduled repeats and return the airings and episodes already accounted for."""
+    rules_by_id = {int(rule["id"]): rule for rule in rules}
+    seen_episodes: dict[int, set[str]] = {rule_id: set() for rule_id in rules_by_id}
+    conn = connect_database(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        # A cancelled airing still reserves its exact time, but not the episode on another day.
+        known_keys = {str(row[0]) for row in conn.execute("SELECT dedupe_key FROM dvr_recordings").fetchall()}
+        recordings = conn.execute(
+            """
+            SELECT id, rule_id, title, subtitle, description, start_at, status
+            FROM dvr_recordings
+            WHERE rule_id IS NOT NULL
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        now_text = _iso(_now())
+        for item in recordings:
+            rule_id = int(item["rule_id"])
+            rule = rules_by_id.get(rule_id)
+            if not rule or item["status"] in {"cancelled", "failed", "missed", "discarded"}:
+                continue
+            known = seen_episodes[rule_id]
+            episode = _episode_identity(item)
+            reason = _series_skip_reason(episode, known, item["start_at"], rule.get("anchor_start_minute_utc"))
+            if item["status"] == "scheduled" and reason:
+                conn.execute(
+                    """
+                    UPDATE dvr_recordings
+                    SET status = 'cancelled', error = ?, updated_at = ?
+                    WHERE id = ? AND status = 'scheduled'
+                    """,
+                    (reason, now_text, int(item["id"])),
+                )
+                continue
+            if episode is not None:
+                known.add(episode[0])
+        conn.commit()
+        return known_keys, seen_episodes
+    finally:
+        conn.close()
+
+
 def sync_series_rules(
     db_path: Path | str,
     *,
@@ -632,101 +693,35 @@ def sync_series_rules(
     }
     wanted_ids = {str(rule["tvg_id"]) for rule in rules}
     schedules = programme_schedule(epg_path, timezone_name=timezone_name, channel_ids=wanted_ids)
-    conn = connect_database(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        known_keys = {str(row[0]) for row in conn.execute("SELECT dedupe_key FROM dvr_recordings").fetchall()}
-        existing_by_rule: dict[int, list[dict[str, Any]]] = {}
-        for row in conn.execute(
-            """
-            SELECT id, rule_id, title, subtitle, description, start_at, status
-            FROM dvr_recordings
-            WHERE rule_id IS NOT NULL
-            ORDER BY id ASC
-            """
-        ).fetchall():
-            existing_by_rule.setdefault(int(row["rule_id"]), []).append(dict(row))
-
-        rules_by_id = {int(rule["id"]): rule for rule in rules}
-        seen_episodes: dict[int, set[str]] = {}
-        now_text = _iso(_now())
-        for rule_id, items in existing_by_rule.items():
-            rule = rules_by_id.get(rule_id)
-            if not rule:
-                continue
-            anchor = rule.get("anchor_start_minute_utc")
-            known = seen_episodes.setdefault(rule_id, set())
-            for item in items:
-                status = str(item.get("status") or "")
-                if status in {"cancelled", "failed", "missed", "discarded"}:
-                    continue
-                episode = _episode_identity(item)
-                duplicate_episode = episode is not None and episode[0] in known
-                off_slot_repeat = (
-                    episode is None
-                    and anchor is not None
-                    and _minute_distance(_start_minute_utc(item.get("start_at")), int(anchor))
-                    > _SERIES_TIME_WINDOW_MINUTES
-                )
-                if status == "scheduled" and (duplicate_episode or off_slot_repeat):
-                    item["status"] = "cancelled"
-                    conn.execute(
-                        """
-                        UPDATE dvr_recordings
-                        SET status = 'cancelled', error = ?, updated_at = ?
-                        WHERE id = ? AND status = 'scheduled'
-                        """,
-                        (
-                            "Skipped a duplicate episode."
-                            if duplicate_episode
-                            else "Skipped a same-title rebroadcast outside the series time slot.",
-                            now_text,
-                            int(item["id"]),
-                        ),
-                    )
-                    continue
-                if episode is not None:
-                    known.add(episode[0])
-        conn.commit()
-    finally:
-        conn.close()
+    known_keys, episodes_by_rule = _reconcile_series_history(db_path, rules)
     created = 0
     for rule in rules:
-        channel = by_tvg.get(str(rule["tvg_id"]))
+        tvg_id = str(rule["tvg_id"])
+        channel = by_tvg.get(tvg_id)
         if not channel:
             continue
         rule_id = int(rule["id"])
-        known_episodes = {
-            episode[0]
-            for item in existing_by_rule.get(rule_id, [])
-            if str(item.get("status") or "") not in {"cancelled", "failed", "missed", "discarded"}
-            if (episode := _episode_identity(item)) is not None
-        }
+        known_episodes = episodes_by_rule[rule_id]
         anchor = rule.get("anchor_start_minute_utc")
-        for programme in schedules.get(str(rule["tvg_id"]), []):
+        for programme in schedules.get(tvg_id, []):
             if _title_key(programme.get("title")) != str(rule["title_key"]):
                 continue
             try:
                 programme_start = _parse_datetime(programme.get("start"))
                 episode = _episode_identity(programme)
-                if episode is not None:
-                    if episode[0] in known_episodes:
-                        continue
-                elif anchor is not None and _minute_distance(
-                    _start_minute_utc(programme.get("start")),
-                    int(anchor),
-                ) > _SERIES_TIME_WINDOW_MINUTES:
+                if _series_skip_reason(episode, known_episodes, programme.get("start"), anchor):
                     continue
-                key = _dedupe_key(str(rule["tvg_id"]), str(programme.get("title") or rule["title"]), programme_start)
+                title = str(programme.get("title") or rule["title"])
+                key = _dedupe_key(tvg_id, title, programme_start)
                 if key in known_keys:
                     continue
                 schedule_recording(
                     db_path,
                     rule_id=rule_id,
                     play_url=str(channel.get("play_url") or ""),
-                    tvg_id=str(rule["tvg_id"]),
+                    tvg_id=tvg_id,
                     channel_name=str(channel.get("name") or rule.get("channel_name") or ""),
-                    title=str(programme.get("title") or rule["title"]),
+                    title=title,
                     subtitle=str(programme.get("subtitle") or ""),
                     description=str(programme.get("description") or ""),
                     start_at=programme_start,
@@ -1138,6 +1133,66 @@ def _idle_recording_file(path: Path) -> bool:
     return first.st_size == second.st_size and first.st_mtime_ns == second.st_mtime_ns
 
 
+def _transcode_recording(
+    source: Path,
+    working: Path,
+    current: dict[str, Any],
+    conversion_log: Path,
+) -> tuple[list[tuple[float, float]], str]:
+    """Write a validated working file and return the applied cuts and any commercial warning."""
+    cuts: list[tuple[float, float]] = []
+    commercial_error = ""
+    duration = 0.0
+    audio_streams = 0
+
+    with _TRANSCODE_SEMAPHORE, conversion_log.open("ab") as log_handle:
+        if current["remove_commercials"]:
+            try:
+                duration, audio_streams = _media_details(source)
+                cuts = _detect_commercials(source, duration, log_handle)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                commercial_error = (
+                    f"Commercial detection failed ({type(exc).__name__}); "
+                    "the recording was converted without cuts."
+                )
+
+        def run(cuts: list[tuple[float, float]], *, force_cpu: bool) -> tuple[list[str], int]:
+            if cuts:
+                command = _commercial_transcode_command(
+                    source,
+                    working,
+                    current,
+                    duration=duration,
+                    audio_streams=audio_streams,
+                    cuts=cuts,
+                    force_cpu=force_cpu,
+                )
+            else:
+                command = _transcode_command(source, working, current, force_cpu=force_cpu)
+            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=log_handle, check=False)
+            return command, result.returncode
+
+        # Retry failed hardware encoding on the CPU before giving up on the cuts.
+        force_cpu = False
+        command, exit_code = run(cuts, force_cpu=force_cpu)
+        if _uses_nvenc(command) and (exit_code != 0 or not _valid_media(working)):
+            working.unlink(missing_ok=True)
+            force_cpu = True
+            _, exit_code = run(cuts, force_cpu=force_cpu)
+        if cuts and (exit_code != 0 or not _valid_media(working)):
+            working.unlink(missing_ok=True)
+            commercial_error = (
+                "Commercial removal failed during FFmpeg processing; "
+                "the recording was converted without cuts."
+            )
+            cuts = []
+            _, exit_code = run(cuts, force_cpu=force_cpu)
+
+    if exit_code != 0 or not _valid_media(working):
+        raise RuntimeError(f"FFmpeg exited with code {exit_code}")
+    return cuts, commercial_error
+
+
 def nightly_maintenance(db_path: Path | str) -> dict[str, Any]:
     current = settings()
     summary = {"checked": 0, "converted": 0, "moved": 0, "commercials_removed": 0, "skipped": 0, "failed": 0}
@@ -1204,85 +1259,15 @@ def nightly_maintenance(db_path: Path | str) -> dict[str, Any]:
                 commercial_seconds=0,
             )
             try:
-                with _TRANSCODE_SEMAPHORE:
-                    with conversion_log.open("ab") as log_handle:
-                        cuts: list[tuple[float, float]] = []
-                        duration = 0.0
-                        audio_streams = 0
-                        commercial_error = ""
-                        force_cpu = False
-                        if current["remove_commercials"]:
-                            try:
-                                duration, audio_streams = _media_details(source)
-                                cuts = _detect_commercials(source, duration, log_handle)
-                            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                                commercial_error = (
-                                    f"Commercial detection failed ({type(exc).__name__}); "
-                                    "the recording was converted without cuts."
-                                )
-
-                        if cuts:
-                            command = _commercial_transcode_command(
-                                source,
-                                working,
-                                current,
-                                duration=duration,
-                                audio_streams=audio_streams,
-                                cuts=cuts,
-                                force_cpu=force_cpu,
-                            )
-                        else:
-                            command = _transcode_command(source, working, current, force_cpu=force_cpu)
-                        result = subprocess.run(
-                            command,
-                            stdout=subprocess.DEVNULL,
-                            stderr=log_handle,
-                            check=False,
-                        )
-                        if _uses_nvenc(command) and (result.returncode != 0 or not _valid_media(working)):
-                            working.unlink(missing_ok=True)
-                            force_cpu = True
-                            if cuts:
-                                command = _commercial_transcode_command(
-                                    source,
-                                    working,
-                                    current,
-                                    duration=duration,
-                                    audio_streams=audio_streams,
-                                    cuts=cuts,
-                                    force_cpu=True,
-                                )
-                            else:
-                                command = _transcode_command(source, working, current, force_cpu=True)
-                            result = subprocess.run(
-                                command,
-                                stdout=subprocess.DEVNULL,
-                                stderr=log_handle,
-                                check=False,
-                            )
-                        if cuts and (result.returncode != 0 or not _valid_media(working)):
-                            working.unlink(missing_ok=True)
-                            commercial_error = (
-                                "Commercial removal failed during FFmpeg processing; "
-                                "the recording was converted without cuts."
-                            )
-                            cuts = []
-                            result = subprocess.run(
-                                _transcode_command(source, working, current, force_cpu=force_cpu),
-                                stdout=subprocess.DEVNULL,
-                                stderr=log_handle,
-                                check=False,
-                            )
-                if result.returncode != 0 or not _valid_media(working):
-                    raise RuntimeError(f"FFmpeg exited with code {result.returncode}")
+                cuts, commercial_error = _transcode_recording(source, working, current, conversion_log)
                 os.replace(working, destination)
                 removed_seconds = sum(stop - start for start, stop in cuts)
-                commercial_status = (
-                    "removed" if cuts else
-                    "failed" if commercial_error else
-                    "none" if current["remove_commercials"] else
-                    "disabled"
-                )
+                if cuts:
+                    commercial_status = "removed"
+                elif commercial_error:
+                    commercial_status = "failed"
+                else:
+                    commercial_status = "none" if current["remove_commercials"] else "disabled"
                 _update_recording(
                     db_path,
                     recording_id,

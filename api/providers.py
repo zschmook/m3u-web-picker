@@ -7,6 +7,17 @@ import sports
 from .http import no_cache
 
 
+def _channel_payload() -> dict:
+    """Count the same channel list the client will receive."""
+    channels = core.combined_channels_for_api()
+    return {
+        "count": len(channels),
+        "channels": channels,
+        "selected_ids": core.selected_ids_payload(),
+        "selection_revision": core.manual_selection_revision(),
+    }
+
+
 def register_provider_routes(app):
     @app.post("/api/load-url")
     def api_load_url():
@@ -34,13 +45,7 @@ def register_provider_routes(app):
         except Exception as exc:
             return jsonify(error=core.redact_url_credentials(str(exc))), 500
 
-        return jsonify(
-            count=len(core.combined_channels_for_api()),
-            channels=core.combined_channels_for_api(),
-            selected_ids=core.selected_ids_payload(),
-            selection_revision=core.manual_selection_revision(),
-            providers=core.provider_sources_payload(),
-        )
+        return jsonify(**_channel_payload(), providers=core.provider_sources_payload())
 
     @app.post("/api/providers/validate")
     def api_validate_provider():
@@ -78,20 +83,13 @@ def register_provider_routes(app):
                 role="primary",
                 load_channels=False,
             )
-        except ValueError as exc:
-            message = core.redact_url_credentials(str(exc))
-            return jsonify(
-                valid=False,
-                waiting_for_credentials=not bool(username and password),
-                error=message,
-            ), 400
         except Exception as exc:
-            message = core.redact_url_credentials(str(exc))
+            status = 400 if isinstance(exc, ValueError) else 502
             return jsonify(
                 valid=False,
                 waiting_for_credentials=not bool(username and password),
-                error=message,
-            ), 502
+                error=core.redact_url_credentials(str(exc)),
+            ), status
 
         return jsonify(
             valid=True,
@@ -127,12 +125,7 @@ def register_provider_routes(app):
         except Exception as exc:
             return jsonify(error=str(exc)), 500
 
-        return jsonify(
-            count=len(core.combined_channels_for_api()),
-            channels=core.combined_channels_for_api(),
-            selected_ids=core.selected_ids_payload(),
-            selection_revision=core.manual_selection_revision(),
-        )
+        return jsonify(_channel_payload())
 
     @app.post("/api/selection")
     def api_selection():
@@ -142,14 +135,20 @@ def register_provider_routes(app):
                 count = core.save_manual_selection(data.get("keys"), data.get("selection_revision"))
             except ValueError as exc:
                 return jsonify(error=str(exc)), 409
-            return no_cache(jsonify(count=count, path=str(core.PLAYLIST_PATH), url="/playlist/channels.m3u",
-                                    selection_revision=core.manual_selection_revision()))
+            return no_cache(jsonify(
+                count=count,
+                path=str(core.PLAYLIST_PATH),
+                url="/playlist/channels.m3u",
+                selection_revision=core.manual_selection_revision(),
+            ))
 
     @app.get("/api/selection/order")
     def api_selection_order():
         with core.state_lock:
-            return no_cache(jsonify(channels=core.selected_channel_order_payload(),
-                                    selection_revision=core.manual_selection_revision()))
+            return no_cache(jsonify(
+                channels=core.selected_channel_order_payload(),
+                selection_revision=core.manual_selection_revision(),
+            ))
 
     @app.post("/api/selection/order")
     def api_save_selection_order():
@@ -161,18 +160,17 @@ def register_provider_routes(app):
             count = core.save_channel_order(keys)
             core.apply_saved_selections_to_loaded_channels()
             core.write_current_playlist()
-            return no_cache(jsonify(count=count, url="/playlist/channels.m3u",
-                                    selection_revision=core.manual_selection_revision()))
+            return no_cache(jsonify(
+                count=count,
+                url="/playlist/channels.m3u",
+                selection_revision=core.manual_selection_revision(),
+            ))
 
     @app.get("/api/channels")
     def api_channels():
         with core.state_lock:
-            combined = core.combined_channels_for_api()
             return no_cache(jsonify(
-                count=len(combined),
-                channels=combined,
-                selected_ids=core.selected_ids_payload(),
-                selection_revision=core.manual_selection_revision(),
+                **_channel_payload(),
                 source_mode=core.source_mode,
                 source_url_configured=bool(core.last_source_url),
                 providers=core.provider_sources_payload(),
@@ -202,11 +200,9 @@ def register_provider_routes(app):
             return jsonify(error=core.redact_url_credentials(str(exc))), 400
         except Exception as exc:
             return jsonify(error=core.redact_url_credentials(str(exc))), 500
-        payload = next(
-            (item for item in core.provider_sources_payload() if item["id"] == source["id"]),
-            None,
-        )
-        return jsonify(source=payload, sources=core.provider_sources_payload()), 201
+        sources = core.provider_sources_payload()
+        payload = next((item for item in sources if item["id"] == source["id"]), None)
+        return jsonify(source=payload, sources=sources), 201
 
     @app.patch("/api/providers/<source_id>")
     def api_edit_provider(source_id):

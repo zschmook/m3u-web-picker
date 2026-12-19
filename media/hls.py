@@ -66,7 +66,9 @@ CastHlsSession = HlsSession
 
 def _normalize_targets(targets: str | Iterable[str]) -> tuple[str, ...]:
     values = [targets] if isinstance(targets, str) else list(targets or [])
-    return tuple(dict.fromkeys(str(value or "").strip() for value in values if str(value or "").strip()))
+    cleaned = (str(value or "").strip() for value in values)
+    # Preserve provider priority when a URL appears in several candidates.
+    return tuple(dict.fromkeys(target for target in cleaned if target))
 
 
 def _remove_session_files(directory: Path) -> None:
@@ -291,6 +293,25 @@ def _hls_command(target: str, directory: Path, *, retain_history: bool = False) 
     ]
 
 
+def _read_ahead_commands(command: list[str]) -> tuple[list[str], list[str]]:
+    """Split the HLS command at the output format so the encoder can run ahead."""
+    output_index = command.index("-f")
+    encoder = command[:output_index]
+    encoder.remove("-re")
+    encoder += [
+        "-sn", "-dn", "-f", "mpegts",
+        "-muxdelay", "0", "-muxpreload", "0", "pipe:1",
+    ]
+    muxer = [
+        command[0], "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-probesize", "65536", "-analyzeduration", "200000", "-f", "mpegts",
+        "-copyts", "-start_at_zero", "-i", "pipe:0",
+        "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy",
+        *command[output_index:],
+    ]
+    return encoder, muxer
+
+
 def _spawn(session: HlsSession, target: str) -> subprocess.Popen:
     command = _hls_command(target, session.directory, retain_history=session.retain_history)
     stderr_path = session.directory / "ffmpeg.stderr.log"
@@ -298,14 +319,8 @@ def _spawn(session: HlsSession, target: str) -> subprocess.Popen:
     try:
         if session.read_ahead:
             from .live_read_ahead import BufferedHlsProcess
-            output_index = command.index("-f")
-            encoder = command[:output_index]
-            encoder.remove("-re")
-            encoder += ["-sn", "-dn", "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "pipe:1"]
-            muxer = [command[0], "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-probesize", "65536", "-analyzeduration", "200000", "-f", "mpegts",
-                "-copyts", "-start_at_zero", "-i", "pipe:0", "-map", "0:v:0?",
-                "-map", "0:a:0?", "-c", "copy", *command[output_index:]]
+
+            encoder, muxer = _read_ahead_commands(command)
             process = BufferedHlsProcess(encoder, muxer, stderr_handle)
         else:
             process = subprocess.Popen(
@@ -403,25 +418,21 @@ def _recover_session(session: HlsSession, *, startup_timeout: float = 12.0) -> b
         with _LOCK:
             if _SESSIONS.get(session.token) is not session:
                 return False
-        if session.process.poll() is None:
-            if not _playlist_stalled(session):
-                return True
-            # A genuinely new encoder clock can be far behind the old one.
-            # Reopen that source with a new HLS discontinuity rather than wait
-            # indefinitely for its timestamp to catch up with the prior epoch.
-            _finish_process(session.process)
-        else:
-            # A buffered worker can have a dead muxer with producer cleanup
-            # still in flight. Finish it here before opening another source.
-            _finish_process(session.process)
+        if session.process.poll() is None and not _playlist_stalled(session):
+            return True
 
+        # A stalled encoder needs a fresh clock. Even an exited muxer may still
+        # own a buffered producer, so finish cleanup before reopening a source.
+        _finish_process(session.process)
         _record_failure(
             session,
             f"HLS source {session.target_index + 1}/{len(session.targets)} disconnected; attempting recovery.",
         )
         count = len(session.targets)
-        order = [((session.target_index + offset) % count) for offset in range(1, count + 1)]
-        for index in order:
+        # Try alternatives first, circling back to the disconnected source last.
+        failed_index = session.target_index
+        for offset in range(1, count + 1):
+            index = (failed_index + offset) % count
             if session.recovery_cancelled.is_set():
                 return False
             if _try_target(session, index, startup_timeout):
@@ -465,10 +476,49 @@ def _schedule_recovery(session: HlsSession) -> None:
             return
         if session.recovery_worker is not None and session.recovery_worker.is_alive():
             return
-        worker = threading.Thread(target=_recover_in_background, args=(session,),
-            name="hls-recovery", daemon=True)
+        worker = threading.Thread(
+            target=_recover_in_background,
+            args=(session,),
+            name="hls-recovery",
+            daemon=True,
+        )
         session.recovery_worker = worker
         worker.start()
+
+
+def _claim_shared_session(
+    candidates: tuple[str, ...],
+    *,
+    read_ahead: bool,
+    retain_history: bool,
+    on_target: Callable[[str | None], None] | None,
+) -> HlsSession | None:
+    """Claim the first matching rolling relay in provider priority order."""
+    tokens: list[str] = []
+    with _LOCK:
+        # A movie viewer owns its paused timeline and starts at its own tune time.
+        if retain_history:
+            return None
+        for target in candidates:
+            token = _TARGETS.get(_target_key(target, read_ahead, retain_history))
+            if token and token not in tokens:
+                tokens.append(token)
+
+    for token in tokens:
+        # get_session may schedule recovery. Recheck ownership under the lock
+        # before incrementing the reference count in case a viewer just left.
+        shared = get_session(token)
+        if shared is None:
+            continue
+        with _LOCK:
+            if _SESSIONS.get(shared.token) is not shared:
+                continue
+            _REFERENCES[shared.token] = _REFERENCES.get(shared.token, 1) + 1
+            shared.last_access_monotonic = time.monotonic()
+            if on_target is not None:
+                shared.on_target = on_target
+            return shared
+    return None
 
 
 def start_session(
@@ -490,25 +540,11 @@ def start_session(
         raise RuntimeError("Curated stream was not found.")
     startup_deadline = time.monotonic() + max(0.0, startup_timeout)
 
-    shared_tokens: list[str] = []
-    with _LOCK:
-        # Each movie viewer joins at its own tune time and owns its paused
-        # timeline. Sharing would start a new viewer at another owner's past.
-        if not retain_history:
-            for target in candidates:
-                token = _TARGETS.get(_target_key(target, read_ahead, retain_history))
-                if token and token not in shared_tokens:
-                    shared_tokens.append(token)
-    for shared_token in shared_tokens:
-        shared = get_session(shared_token)
-        if shared is not None:
-            with _LOCK:
-                if _SESSIONS.get(shared.token) is shared:
-                    _REFERENCES[shared.token] = _REFERENCES.get(shared.token, 1) + 1
-                    shared.last_access_monotonic = time.monotonic()
-                    if on_target is not None:
-                        shared.on_target = on_target
-                    return shared
+    shared = _claim_shared_session(
+        candidates, read_ahead=read_ahead, retain_history=retain_history, on_target=on_target
+    )
+    if shared is not None:
+        return shared
 
     pipeline_token = media_pipeline.acquire_session("hls")
     token = secrets.token_urlsafe(18)
@@ -532,9 +568,9 @@ def start_session(
 
     # Keep the currently playing relay alive while a replacement warms up.
     with _LOCK:
-        oldest = [item for item in sorted(_SESSIONS.values(), key=lambda item: item.created_monotonic)[:-3]
-                  if not item.retain_history]
-    for old in oldest:
+        by_age = sorted(_SESSIONS.values(), key=lambda item: item.created_monotonic)
+        old_relays = [item for item in by_age[:-3] if not item.retain_history]
+    for old in old_relays:
         stop_session(old.token)
 
     for index in range(len(candidates)):
@@ -588,31 +624,33 @@ def touch_session(token: str) -> HlsSession | None:
     return None
 
 
+def _receiver_playlist(session: HlsSession) -> Path | None:
+    """Keep FFmpeg's append_list input intact and serve the last good receiver view."""
+    with session.manifest_lock:
+        path = session.directory / "receiver.m3u8"
+        try:
+            raw = (session.directory / "stream.m3u8").read_text(encoding="utf-8")
+            if "#EXTINF:" not in raw:
+                return path if path.is_file() else None
+            normalized = session.manifest_normalizer.normalize(raw, generation=session.recovery_count)
+            temporary = path.with_suffix(".m3u8.tmp")
+            temporary.write_text(normalized, encoding="utf-8")
+            temporary.replace(path)
+            return path
+        except (OSError, ValueError):
+            return path if path.is_file() else None
+
+
 def safe_media_file(token: str, filename: str) -> Path | None:
     session = touch_session(token)
     if session is None:
         return None
     name = str(filename or "")
     if name == "stream.m3u8":
-        # FFmpeg must keep its original manifest for append_list. Publish a
-        # separate receiver view whose segment epochs survive sliding/recovery.
-        with session.manifest_lock:
-            path = session.directory / "receiver.m3u8"
-            try:
-                raw = (session.directory / name).read_text(encoding="utf-8")
-                if "#EXTINF:" not in raw:
-                    return path if path.is_file() else None
-                normalized = session.manifest_normalizer.normalize(raw, generation=session.recovery_count)
-                temporary = path.with_suffix(".m3u8.tmp")
-                temporary.write_text(normalized, encoding="utf-8")
-                temporary.replace(path)
-                return path
-            except (OSError, ValueError):
-                return path if path.is_file() else None
-    elif name.startswith("segment_") and name.endswith(".ts") and name[8:-3].isdigit():
-        path = session.directory / name
-    else:
+        return _receiver_playlist(session)
+    if not (name.startswith("segment_") and name.endswith(".ts") and name[8:-3].isdigit()):
         return None
+    path = session.directory / name
     try:
         path.resolve().relative_to(session.directory.resolve())
     except (OSError, ValueError):

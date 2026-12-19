@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import gzip
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -237,6 +237,89 @@ def rewrite_filtered_xmltv_result(
     return attrs, channels, programmes, found_channels, found_programmes
 
 
+def iter_public_epg_blocks(
+    lines: Iterable[str], cancel_check: Callable[[], bool] | None = None
+) -> Iterator[tuple[str, str]]:
+    """Stream the public feed's line-delimited blocks without parsing unrelated programmes."""
+    import sports
+
+    kind = ""
+    block: list[str] = []
+    for number, line in enumerate(lines, start=1):
+        if number % 50_000 == 0 and cancel_check and cancel_check():
+            raise sports.ScanCancelled()
+
+        if not kind:
+            stripped = line.lstrip()
+            if stripped.startswith("<channel "):
+                kind = "channel"
+            elif stripped.startswith("<programme "):
+                kind = "programme"
+            else:
+                continue
+
+        block.append(line)
+        if f"</{kind}>" in line:
+            yield kind, "".join(block)
+            kind = ""
+            block = []
+
+
+def _matches_display_name(block: str, wanted_names: set[str], normalize: Callable[[str], str]) -> bool:
+    try:
+        channel = ElementTree.fromstring(block)
+        return any(
+            normalize(child.text.strip()) in wanted_names
+            for child in channel
+            if child.tag.rsplit("}", 1)[-1] == "display-name" and child.text
+        )
+    except Exception:
+        return False
+
+
+def filter_public_epg_file(
+    source: Path,
+    destination: Path,
+    *,
+    wanted_ids: set[str],
+    wanted_names: set[str],
+    normalize: Callable[[str], str],
+    cancel_check=None,
+) -> tuple[int, int]:
+    """Copy matching blocks into a temporary gzip file, preserving their original XML."""
+    effective_ids = set(wanted_ids)
+    id_re = re.compile(r'\b(?:id|channel)="([^"]+)"')
+    kept_channels = 0
+    kept_programmes = 0
+
+    with (
+        gzip.open(source, "rt", encoding="utf-8", errors="replace") as input_handle,
+        gzip.open(destination, "wt", encoding="utf-8", compresslevel=1) as output_handle,
+    ):
+        output_handle.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+        output_handle.write('<tv source-info-name="IPTV-EPG.org filtered" source-info-url="https://iptv-epg.org">\n')
+        for kind, block in iter_public_epg_blocks(input_handle, cancel_check):
+            match = id_re.search(block)
+            channel_id = match.group(1) if match else ""
+            if channel_id not in effective_ids:
+                if kind != "channel" or not wanted_names:
+                    continue
+                if not _matches_display_name(block, wanted_names, normalize):
+                    continue
+                # A display-name match also selects the programmes that follow.
+                if channel_id:
+                    effective_ids.add(channel_id)
+
+            output_handle.write(block)
+            if kind == "channel":
+                kept_channels += 1
+            else:
+                kept_programmes += 1
+        output_handle.write("</tv>\n")
+
+    return kept_channels, kept_programmes
+
+
 def rewrite_public_epg_file(
     path: Path,
     *,
@@ -246,15 +329,12 @@ def rewrite_public_epg_file(
     cancel_check=None,
 ) -> tuple[int, int]:
     """Rewrite one already-filtered public gzip guide to exact Picker IDs."""
-    import sports
-
     source = Path(path)
     temp = source.with_name(source.name + ".compat.tmp")
     temp.unlink(missing_ok=True)
     source_targets: dict[str, set[str]] = {}
     kept_channels = 0
     kept_programmes = 0
-    scanned_lines = 0
 
     try:
         with gzip.open(source, "rt", encoding="utf-8", errors="replace") as input_handle, gzip.open(
@@ -262,35 +342,10 @@ def rewrite_public_epg_file(
         ) as output_handle:
             output_handle.write('<?xml version="1.0" encoding="UTF-8"?>\n')
             output_handle.write('<tv source-info-name="IPTV-EPG.org filtered" source-info-url="https://iptv-epg.org">\n')
-            block_lines: list[str] = []
-            block_kind = ""
-
-            for line in input_handle:
-                scanned_lines += 1
-                if scanned_lines % 50000 == 0 and cancel_check and cancel_check():
-                    raise sports.ScanCancelled()
-                stripped = line.lstrip()
-                if not block_kind:
-                    if stripped.startswith("<channel "):
-                        block_kind = "channel"
-                        block_lines = [line]
-                    elif stripped.startswith("<programme "):
-                        block_kind = "programme"
-                        block_lines = [line]
-                    else:
-                        continue
-                else:
-                    block_lines.append(line)
-
-                if f"</{block_kind}>" not in line:
-                    continue
-
-                block = "".join(block_lines)
+            for block_kind, block in iter_public_epg_blocks(input_handle, cancel_check):
                 try:
                     element = ElementTree.fromstring(block)
                 except ElementTree.ParseError:
-                    block_kind = ""
-                    block_lines = []
                     continue
 
                 if block_kind == "channel":
@@ -317,16 +372,17 @@ def rewrite_public_epg_file(
                         kept_channels += 1
                 else:
                     source_id = str(element.attrib.get("channel", "") or "").strip()
-                    targets = source_targets.get(source_id) or id_targets.get(source_id) or ({source_id} if source_id else set())
+                    targets = (
+                        source_targets.get(source_id)
+                        or id_targets.get(source_id)
+                        or ({source_id} if source_id else set())
+                    )
                     for target in sorted(targets):
                         clone = ElementTree.fromstring(block)
                         clone.attrib["channel"] = target
                         output_handle.write(ElementTree.tostring(clone, encoding="unicode"))
                         output_handle.write("\n")
                         kept_programmes += 1
-
-                block_kind = ""
-                block_lines = []
 
             output_handle.write("</tv>\n")
 

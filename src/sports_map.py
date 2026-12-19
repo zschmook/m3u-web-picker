@@ -209,77 +209,160 @@ def match_event(league, title, kickoff, events):
     return min(choices, key=lambda e: abs(stamp(e['date']) - kickoff), default=None)
 
 
+EVENT_WINDOW_SUFFIX = '— Event window'
+
+
+def _game_programme(channel, kickoff):
+    """Prefer real guide entries closest to kickoff, then fall back to the current slot."""
+    slots = [channel.get('now'), *channel.get('upcoming', []), channel.get('next')]
+    candidates = []
+    for programme in slots:
+        if not programme:
+            continue
+        title = programme.get('title')
+        if not title or title.startswith('Upcoming:') or title.endswith(EVENT_WINDOW_SUFFIX):
+            continue
+        candidates.append(programme)
+
+    if not candidates:
+        return channel.get('now') or {}
+    if not kickoff:
+        return candidates[0]
+    return min(candidates, key=lambda entry: abs(stamp(entry.get('start')) - kickoff))
+
+
+def _game_location(meta, description, record, candidate, teams):
+    if meta:
+        venue = meta['venue']
+        region = region_for(venue)
+        if region != '??':
+            return dict(
+                region=region,
+                venue=venue.get('fullName', ''),
+                city=venue.get('address', {}).get('city', ''),
+                locationSource='Matched game venue',
+            )
+
+    # Event-window descriptions are synthetic. The matching generated row
+    # retains the original EPG venue even after that programme leaves now/next.
+    original_description = str((record.get('epg_programme') or {}).get('description') or '')
+    return (
+        description_location(description)
+        or description_location(original_description)
+        or home_location(candidate, teams)
+        or {}
+    )
+
+
+def _game_status(channel, programme, meta, kickoff, now):
+    """Live scores take priority over the guide's scheduled broadcast window."""
+    state = (meta or {}).get('state')
+    if state == 'in':
+        return 'live', 'LIVE', meta['clock']
+    current_title = str((channel.get('now') or {}).get('title', ''))
+    if current_title.endswith(EVENT_WINDOW_SUFFIX) or state == 'post':
+        return 'ended', 'EVENT WINDOW', 'Event ended'
+    if kickoff <= now.timestamp() < stamp(programme.get('stop')):
+        return 'on-air', 'ON AIR', 'On air'
+    clock = 'Time not listed'
+    if kickoff:
+        clock = datetime.fromtimestamp(kickoff, ET).strftime('%I:%M %p %Z').lstrip('0')
+    return 'upcoming', 'UPCOMING', clock
+
+
+def _map_feed(channel, feed_name, programme, title, description):
+    guide_entry = dict(
+        title=programme.get('title', title),
+        description=description[:2000],
+        start=int(stamp(programme.get('start'))),
+        stop=int(stamp(programme.get('stop'))),
+        restart_url='',
+        subtitle='',
+    )
+    return dict(
+        id=channel['tvg_id'],
+        number=int(channel['number']),
+        name=feed_name or 'Generated feed',
+        available=channel.get('available'),
+        play_url=channel['play_url'],
+        generated_id=channel['tvg_id'],
+        is_sports=True,
+        programmes=[guide_entry],
+    )
+
+
 def make_map(channels, generated=(), events=(), teams=TEAMS, now=None):
+    """Group generated feeds by game, then sort games within each region."""
     now = datetime.now(timezone.utc) if now is None else now
-    records = {int(r['assigned_number']): r for r in generated}
-    regions = [dict(r, games=[]) for r in REGIONS]
-    by_region = {r['id']: r for r in regions}
+    records = {int(row['assigned_number']): row for row in generated}
+    regions = [dict(region, games=[]) for region in REGIONS]
+    by_region = {region['id']: region for region in regions}
     groups = {}
-    rows = [c for c in channels if generated_channel(c)]
+    rows = [channel for channel in channels if generated_channel(channel)]
     for channel in rows:
         league, title, feed_name = split_name(channel)
+        # A channel number may have been reassigned since this record was saved.
         stored = records.get(int(channel['number']), {})
         record = stored if stored.get('display_name') == channel.get('name') else {}
         kickoff = stamp(record.get('event_start'))
-        candidates = [p for p in [channel.get('now'), *channel.get('upcoming', []), channel.get('next')]
-                      if p and p.get('title') and not p['title'].startswith('Upcoming:') and not p['title'].endswith('— Event window')]
-        if kickoff:
-            candidates.sort(key=lambda p: abs(stamp(p.get('start')) - kickoff))
-        programme = next(iter(candidates), channel.get('now') or {})
+        programme = _game_programme(channel, kickoff)
         kickoff = kickoff or stamp(programme.get('start'))
         description = str(programme.get('description') or '')
-        first = description.split('\n')[0]
-        if not re.search(r'\s(at|vs\.?|@)\s', title, re.I) and re.fullmatch(r'[^.:]{2,60}\s(at|vs\.?)\s[^.:]{2,60}', first):
-            title = first
+        first_line = description.partition('\n')[0]
+        if not re.search(r'\s(at|vs\.?|@)\s', title, re.I) and re.fullmatch(
+            r'[^.:]{2,60}\s(at|vs\.?)\s[^.:]{2,60}', first_line
+        ):
+            title = first_line
+
         meta = match_event(league, title, kickoff, events)
-        located = None
-        if meta and region_for(meta['venue']) != '??':
-            located = dict(region=region_for(meta['venue']), venue=meta['venue'].get('fullName', ''),
-                           city=meta['venue'].get('address', {}).get('city', ''), locationSource='Matched game venue')
-        # Event-window descriptions are synthetic. The matching generated row
-        # retains the original EPG venue even after that programme leaves now/next.
-        original_description = str((record.get('epg_programme') or {}).get('description') or '')
         candidate = home_candidate(league, title, description, record, programme, meta, teams)
-        located = located or description_location(description) or description_location(original_description) or home_location(candidate, teams) or {}
-        sport = sport_for(league)
-        if sport == 'Other' and candidate:
-            sport = sport_for(candidate['scope'])
-        region = located.get('region', '??')
-        if region not in by_region:
-            region = '??'
+        location = _game_location(meta, description, record, candidate, teams)
+        league_sport = sport_for(league)
         identity = normal(title.split(':')[-1])
-        if sport_for(league) == 'Golf' and located:
-            identity = normal(located['venue'])
+        if league_sport == 'Golf' and location:
+            identity = normal(location['venue'])
         key = meta['id'] if meta else f'{normal(league)}|{identity}|{kickoff}'
+
         if key not in groups:
-            ended = str((channel.get('now') or {}).get('title', '')).endswith('— Event window') or (meta or {}).get('state') == 'post'
-            phase = 'live' if (meta or {}).get('state') == 'in' else 'ended' if ended else 'on-air' if kickoff <= now.timestamp() < stamp(programme.get('stop')) else 'upcoming'
-            clock = datetime.fromtimestamp(kickoff, ET).strftime('%I:%M %p %Z').lstrip('0') if kickoff else 'Time not listed'
-            if phase == 'live':
-                clock = meta['clock']
-            elif phase == 'on-air':
-                clock = 'On air'
-            elif phase == 'ended':
-                clock = 'Event ended'
-            groups[key] = dict(id='picker-' + hashlib.sha256(key.encode()).hexdigest()[:24], title=title,
-                name=(meta or {}).get('name') or title, league=league, sport=sport, region=region,
-                phase=phase, live=phase == 'live', clock=clock, kickoff=kickoff,
-                statusLabel={'live': 'LIVE', 'on-air': 'ON AIR', 'ended': 'EVENT WINDOW', 'upcoming': 'UPCOMING'}[phase],
-                score=(meta['away']['score'] + '–' + meta['home']['score']) if meta and meta.get('state') in ('in', 'post') else '',
-                venue=located.get('venue', 'Location not provided'), locationSource=located.get('locationSource', 'Needs venue metadata'),
-                locationInferred=located.get('locationInferred', False), feeds=[])
-        start, stop = stamp(programme.get('start')), stamp(programme.get('stop'))
-        groups[key]['feeds'].append(dict(id=channel['tvg_id'], number=int(channel['number']), name=feed_name or 'Generated feed',
-            available=channel.get('available'), play_url=channel['play_url'], generated_id=channel['tvg_id'],
-            is_sports=True, programmes=[dict(title=programme.get('title', title), description=description[:2000],
-                start=int(start), stop=int(stop), restart_url='', subtitle='')]))
+            region = location.get('region', '??')
+            sport = league_sport
+            if sport == 'Other' and candidate:
+                sport = sport_for(candidate['scope'])
+            phase, label, clock = _game_status(channel, programme, meta, kickoff, now)
+            score = ''
+            if meta and meta.get('state') in ('in', 'post'):
+                score = meta['away']['score'] + '–' + meta['home']['score']
+            groups[key] = dict(
+                id='picker-' + hashlib.sha256(key.encode()).hexdigest()[:24],
+                title=title,
+                name=(meta or {}).get('name') or title,
+                league=league,
+                sport=sport,
+                region=region if region in by_region else '??',
+                phase=phase,
+                live=phase == 'live',
+                clock=clock,
+                kickoff=kickoff,
+                statusLabel=label,
+                score=score,
+                venue=location.get('venue', 'Location not provided'),
+                locationSource=location.get('locationSource', 'Needs venue metadata'),
+                locationInferred=location.get('locationInferred', False),
+                feeds=[],
+            )
+        groups[key]['feeds'].append(_map_feed(channel, feed_name, programme, title, description))
+
     for game in groups.values():
-        game['feeds'].sort(key=lambda f: f['number'])
+        game['feeds'].sort(key=lambda feed: feed['number'])
         by_region[game['region']]['games'].append(game)
     for region in regions:
-        region['games'].sort(key=lambda g: (g['phase'] not in ('live', 'on-air'), g['kickoff'], g['title']))
-    return dict(source='picker-generated', states=regions, totalGames=len(groups), totalChannels=len(rows),
-                updatedAt=now.isoformat(), refreshSeconds=30, metadataRefreshSeconds=1800)
+        region['games'].sort(key=lambda game: (
+            game['phase'] not in ('live', 'on-air'), game['kickoff'], game['title']
+        ))
+    return dict(
+        source='picker-generated', states=regions, totalGames=len(groups), totalChannels=len(rows),
+        updatedAt=now.isoformat(), refreshSeconds=30, metadataRefreshSeconds=1800,
+    )
 
 
 def fetch_json(url):
@@ -356,8 +439,41 @@ class DailyMapCache:
                 self.loading = False
 
 
+TEAM_ROUTES = {
+    'ncaa': (
+        'football/college-football',
+        'basketball/mens-college-basketball',
+        'hockey/mens-college-hockey',
+    ),
+    'nhl': ('hockey/nhl',),
+}
+
+
+EXTRA_TEAM_ALIASES = {'Ole Miss Rebels': 'Mississippi', 'Pittsburgh Panthers': 'Pitt'}
+
+
+def _team_aliases(team):
+    fields = ('displayName', 'location', 'shortDisplayName', 'abbreviation')
+    aliases = [team.get(field, '') for field in fields]
+    extra = EXTRA_TEAM_ALIASES.get(team.get('displayName'))
+    if extra:
+        aliases.append(extra)
+    return aliases
+
+
+def _lookup_key(candidate):
+    return candidate['scope'] + ':' + normal(candidate['name'])
+
+
+def _lookup_due(candidate, teams, lookups):
+    if home_location(candidate, TEAMS + teams):
+        return False
+    return time.time() - lookups.get(_lookup_key(candidate), 0) >= 3600
+
+
 class MetadataCache:
-    """No request-thread network waits; failed enrichment retains last good data."""
+    """No request-thread network waits. Failed enrichment retains last good data."""
+
     def __init__(self, path, fetch=fetch_json):
         self.path, self.fetch = Path(path), fetch
         self.lock, self.loading = threading.Lock(), False
@@ -370,84 +486,126 @@ class MetadataCache:
             pass
 
     def snapshot(self, channels):
-        needed = {split_name(c)[0] for c in channels if generated_channel(c)} & FEEDS.keys()
+        needed = {split_name(channel)[0] for channel in channels if generated_channel(channel)} & FEEDS.keys()
         candidates = []
-        for c in channels:
-            if generated_channel(c):
-                league, title, _ = split_name(c)
-                p = c.get('now') or {}
-                candidate = home_candidate(league, title, p.get('description', ''))
-                if candidate:
-                    candidates.append(candidate)
+        for channel in channels:
+            if not generated_channel(channel):
+                continue
+            league, title, _ = split_name(channel)
+            programme = channel.get('now') or {}
+            candidate = home_candidate(league, title, programme.get('description', ''))
+            if candidate:
+                candidates.append(candidate)
         with self.lock:
             result = dict(self.cached)
-            due = time.time() - self.cached['at'] >= 1800 or not needed <= set(self.cached['leagues'])
-            missing = any(not home_location(c, TEAMS + self.cached['teams']) and
-                          time.time() - self.cached['lookups'].get(c['scope'] + ':' + normal(c['name']), 0) >= 3600 for c in candidates)
+            expired = time.time() - self.cached['at'] >= 1800
+            due = expired or not needed <= set(self.cached['leagues'])
+            missing = any(
+                _lookup_due(candidate, self.cached['teams'], self.cached['lookups'])
+                for candidate in candidates
+            )
             if not self.loading and (due or missing):
                 self.loading = True
-                threading.Thread(target=self.refresh, args=(needed, candidates), daemon=True, name='sports-map-metadata').start()
+                threading.Thread(
+                    target=self.refresh, args=(needed, candidates), daemon=True, name='sports-map-metadata',
+                ).start()
             result['loading'] = self.loading
         return result
+
+    def _fetch_scoreboard(self, job):
+        league, day = job
+        route, query = FEEDS[league]
+        try:
+            data = self.fetch(
+                f'https://site.api.espn.com/apis/site/v2/sports/{route}/scoreboard'
+                f'?dates={day}&limit=1000{query}'
+            )
+            if not isinstance(data.get('events'), list):
+                return league, None
+            return league, compact_events(league, data)
+        except (OSError, ValueError, TypeError, KeyError):
+            return league, None
+
+    def _refresh_events(self, needed, local, previous):
+        dates = [(local - timedelta(days=1)).strftime('%Y%m%d'), local.strftime('%Y%m%d')]
+        jobs = [(league, day) for league in sorted(needed) for day in dates]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            replies = list(pool.map(self._fetch_scoreboard, jobs))
+
+        # A failed date must not erase yesterday's still-running games.
+        failed = {league for league, rows in replies if rows is None}
+        succeeded = needed - failed
+        events = {event['id']: event for event in previous if event['league'] not in succeeded}
+        for league, rows in replies:
+            if league in succeeded:
+                for event in rows:
+                    events[event['id']] = event
+        return list(events.values()), bool(failed)
+
+    def _lookup_team(self, candidate, route, local, catalogues):
+        if route not in catalogues:
+            catalogues[route] = self.fetch(
+                f'https://site.api.espn.com/apis/site/v2/sports/{route}/teams?limit=1000'
+            )
+        rows = catalogues[route]['sports'][0]['leagues'][0]['teams']
+        name = normal(candidate['name'])
+        matches = [
+            row['team'] for row in rows
+            if name in {normal(alias) for alias in _team_aliases(row['team'])}
+        ]
+        if len(matches) != 1 or not re.fullmatch(r'\d+', str(matches[0]['id'])):
+            return None
+
+        team = matches[0]
+        family, league = route.split('/')
+        season = local.year
+        if family == 'football' and local.month < 3:
+            season -= 1
+        elif family != 'football' and local.month >= 8:
+            season += 1
+        url = (
+            f'https://sports.core.api.espn.com/v2/sports/{family}/leagues/{league}'
+            f'/seasons/{season}/teams/{team["id"]}?lang=en&region=us'
+        )
+        detail = self.fetch(url)
+        region = region_for(detail.get('venue') or {})
+        if region == '??':
+            return None
+        return dict(
+            scope=candidate['scope'], name=team['displayName'],
+            aliases=_team_aliases(team), region=region, source=url,
+        )
+
+    def _refresh_teams(self, candidates, local, old):
+        teams = list(old['teams'])
+        lookups = dict(old['lookups'])
+        catalogues = {}
+        for candidate in candidates:
+            if not _lookup_due(candidate, teams, lookups):
+                continue
+            for route in TEAM_ROUTES.get(candidate['scope'], ()):
+                try:
+                    team = self._lookup_team(candidate, route, local, catalogues)
+                except (OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+                if team:
+                    teams.append(team)
+                    break
+            # Throttle failed lookups as well as successful ones.
+            lookups[_lookup_key(candidate)] = time.time()
+        return teams, lookups
 
     def refresh(self, needed, candidates):
         try:
             with self.lock:
                 old = dict(self.cached)
             local = datetime.now(ET)
-            dates = [(local - timedelta(days=1)).strftime('%Y%m%d'), local.strftime('%Y%m%d')]
-            def board(job):
-                league, day = job
-                route, query = FEEDS[league]
-                try:
-                    data = self.fetch(f'https://site.api.espn.com/apis/site/v2/sports/{route}/scoreboard?dates={day}&limit=1000{query}')
-                    if not isinstance(data.get('events'), list):
-                        return league, None
-                    return league, compact_events(league, data)
-                except (OSError, ValueError, TypeError, KeyError):
-                    return league, None
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                replies = list(pool.map(board, [(league, day) for league in sorted(needed) for day in dates]))
-            # A failed date must not erase yesterday's still-running games.
-            succeeded = {league for league in needed if all(events is not None for name, events in replies if name == league)}
-            events = {e['id']: e for e in old['events'] if e['league'] not in succeeded}
-            for league, rows in replies:
-                if league in succeeded:
-                    for event in rows or []:
-                        events[event['id']] = event
-            teams = list(old['teams'])
-            lookups = dict(old['lookups'])
-            catalogues = {}
-            for candidate in candidates:
-                key = candidate['scope'] + ':' + normal(candidate['name'])
-                if home_location(candidate, TEAMS + teams) or time.time() - lookups.get(key, 0) < 3600:
-                    continue
-                routes = ['football/college-football', 'basketball/mens-college-basketball', 'hockey/mens-college-hockey'] if candidate['scope'] == 'ncaa' else ['hockey/nhl'] if candidate['scope'] == 'nhl' else []
-                for route in routes:
-                    try:
-                        if route not in catalogues:
-                            catalogues[route] = self.fetch(f'https://site.api.espn.com/apis/site/v2/sports/{route}/teams?limit=1000')
-                        rows = catalogues[route]['sports'][0]['leagues'][0]['teams']
-                        def aliases(t):
-                            return [t.get(k, '') for k in ('displayName', 'location', 'shortDisplayName', 'abbreviation')] + ({'Ole Miss Rebels': ['Mississippi'], 'Pittsburgh Panthers': ['Pitt']}.get(t.get('displayName'), []))
-                        matches = [r['team'] for r in rows if normal(candidate['name']) in {normal(a) for a in aliases(r['team'])}]
-                        if len(matches) != 1 or not re.fullmatch(r'\d+', str(matches[0]['id'])):
-                            continue
-                        t = matches[0]
-                        family, league = route.split('/')
-                        season = local.year - (local.month < 3) if family == 'football' else local.year + (local.month >= 8)
-                        url = f'https://sports.core.api.espn.com/v2/sports/{family}/leagues/{league}/seasons/{season}/teams/{t["id"]}?lang=en&region=us'
-                        detail = self.fetch(url)
-                        region = region_for(detail.get('venue') or {})
-                        if region == '??':
-                            continue
-                        teams.append(dict(scope=candidate['scope'], name=t['displayName'], aliases=aliases(t), region=region, source=url))
-                        break
-                    except (OSError, ValueError, TypeError, KeyError, IndexError):
-                        continue
-                lookups[key] = time.time()
-            cached = dict(at=time.time(), leagues=sorted(needed), events=list(events.values()), teams=teams, lookups=lookups,
-                          stale=not needed <= succeeded)
+            events, stale = self._refresh_events(needed, local, old['events'])
+            teams, lookups = self._refresh_teams(candidates, local, old)
+            cached = dict(
+                at=time.time(), leagues=sorted(needed), events=events,
+                teams=teams, lookups=lookups, stale=stale,
+            )
             with self.lock:
                 self.cached = cached
             try:

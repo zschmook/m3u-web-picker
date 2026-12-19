@@ -192,31 +192,33 @@ def _merge_and_filter_events(ctx: ScanContext, active_api_anchors: list[dict]) -
 
     started = perf_counter()
     window_start, window_end, _ = _s._target_window(ctx.scan_anchor, ctx.settings)
-    untimed_events = [
-        event for event in ctx.events if not _s._event_has_usable_timing(event)
-    ]
-    if ctx.settings.get("everything_mode"):
-        relevant_untimed_events = untimed_events
-    else:
-        # Provider catalogs contain many permanent sports networks and feeds
-        # whose names resemble events (F1 onboard cameras, wrestling networks,
-        # soccer placeholders, and similar channels). They are still excluded
-        # without schedule confirmation, but only an untimed candidate covered
-        # by an enabled rule should appear in the update summary.
-        relevant_untimed_events = [
-            event
-            for event in untimed_events
-            if _s._matching_rules(event, ctx.rule_index)
-        ]
-    ctx.untimed_skipped = len(relevant_untimed_events)
-    ctx.events = [
-        event
-        for event in ctx.events
-        if _s._event_has_usable_timing(event)
-        and _s._event_overlaps_window(event, window_start, window_end)
-        and not _s._event_is_stale(event, ctx.scan_anchor)
-    ]
+    everything_mode = ctx.settings.get("everything_mode")
+    ctx.untimed_skipped = 0
+    in_window = []
+    for event in ctx.events:
+        if not _s._event_has_usable_timing(event):
+            # Permanent network names can look like events. Only report
+            # untimed candidates the user's current rules would select.
+            if everything_mode or _s._matching_rules(event, ctx.rule_index):
+                ctx.untimed_skipped += 1
+            continue
+        if not _s._event_overlaps_window(event, window_start, window_end):
+            continue
+        if not _s._event_is_stale(event, ctx.scan_anchor):
+            in_window.append(event)
+    ctx.events = in_window
     ctx.timed("window_filter", started)
+
+
+def _everything_mode_rule(event: dict) -> dict:
+    return {
+        "id": 0,
+        "scope_type": "sport",
+        "scope_id": event.get("sport_id") or event.get("league_id") or "sports",
+        "display_name": "Everything Mode",
+        "feed_preference": "best",
+        "enabled": 1,
+    }
 
 
 def _select_events(ctx: ScanContext) -> None:
@@ -228,18 +230,9 @@ def _select_events(ctx: ScanContext) -> None:
         if index % 100 == 0:
             _s._raise_if_cancelled(ctx.cancel_check)
         if everything_mode:
-            event["matched_rule"] = {
-                "id": 0,
-                "scope_type": "sport",
-                "scope_id": event.get("sport_id")
-                or event.get("league_id")
-                or "sports",
-                "display_name": "Everything Mode",
-                "feed_preference": "best",
-                "enabled": 1,
-            }
-            event["matched_rules"] = [event["matched_rule"]]
-            event["expanded_feeds"] = False
+            controlling_rule = _everything_mode_rule(event)
+            matched = [controlling_rule]
+            expanded_feeds = False
         else:
             matched = _s._matching_rules(event, ctx.rule_index)
             if not matched:
@@ -248,9 +241,9 @@ def _select_events(ctx: ScanContext) -> None:
                 event,
                 matched,
             )
-            event["matched_rules"] = matched
-            event["matched_rule"] = controlling_rule
-            event["expanded_feeds"] = expanded_feeds
+        event["matched_rule"] = controlling_rule
+        event["matched_rules"] = matched
+        event["expanded_feeds"] = expanded_feeds
         selected.append(event)
     ctx.selected_events = selected
     ctx.timed("rule_matching", started)
@@ -270,11 +263,66 @@ def _select_events(ctx: ScanContext) -> None:
     )
 
 
+def _channel_for_feed(
+    ctx: ScanContext,
+    event: dict,
+    feed: dict,
+    *,
+    classification_id: str,
+    group_title: str,
+    assigned_number: int,
+) -> dict:
+    """Build one generated row, retaining both provider and playback identities."""
+    channel = feed["channel"]
+    feed_type = feed["feed_type"]
+    feed_label, subtitle = _s._feed_label(feed_type, event, feed.get("team_id", ""))
+    event_start = event.get("start")
+    if event_start:
+        timezone = ZoneInfo(str(ctx.settings.get("timezone", "America/New_York")))
+        start_text = _s._clock_text(event_start.astimezone(timezone))
+        subtitle = f"{subtitle} • {start_text}"
+    display_name = (
+        f"{_s._classification_label(classification_id)} • "
+        f"{event['display_name']} — {feed_label}"
+    )
+
+    logo = _s._preferred_feed_logo(event, feed, channel, ctx.team_catalog)
+    source_channel_key = str(channel.get("url", "") or "")
+    channel_key = f"sports:{event['event_key']}:{feed_type}:{source_channel_key}"
+    event_end = _s._event_end(event)
+    item = {
+        "channel_key": channel_key,
+        "source_channel_key": source_channel_key,
+        "event_key": event["event_key"],
+        "league_id": classification_id,
+        "display_name": display_name,
+        "subtitle": subtitle,
+        "feed_type": feed_type,
+        "assigned_number": assigned_number,
+        "group_title": group_title,
+        "url": source_channel_key,
+        "playback_url": _s.generated_stream_path(assigned_number),
+        "tvg_id": _s._generated_tvg_id(channel_key),
+        "source_tvg_id": str(channel.get("tvg_id", "") or ""),
+        "tvg_logo": logo,
+        "event_title": event.get("display_name", ""),
+        "event_start": event_start.isoformat() if event_start else None,
+        "event_end": event_end.isoformat() if event_end else None,
+        "is_replay": bool(event.get("is_replay")),
+        "epg_programme": _s._serialize_epg_programme(event),
+    }
+    item["epg_programme"]["_stream_candidates"] = feed.get(
+        "stream_candidates", [source_channel_key]
+    )
+    item["raw"] = _s._generated_raw(channel, item)
+    return item
+
+
 def _build_generated_channels(ctx: ScanContext) -> None:
     ctx.configured_start_number = int(ctx.settings.get("start_channel", 1000))
     ctx.start_number = _s.effective_start_channel(
         ctx.configured_start_number,
-        max(ctx.manual_channel_count,ctx.reserved_channel_number),
+        max(ctx.manual_channel_count, ctx.reserved_channel_number),
     )
     ctx.block_size = int(ctx.settings.get("channels_per_event", 10))
     group_title = str(ctx.settings.get("group_title", "Sports Today"))
@@ -295,23 +343,6 @@ def _build_generated_channels(ctx: ScanContext) -> None:
             ctx.settings,
         )[: ctx.block_size]
         for feed_index, feed in enumerate(feeds):
-            channel = feed["channel"]
-            feed_type = feed["feed_type"]
-            feed_label, subtitle = _s._feed_label(
-                feed_type,
-                event,
-                feed.get("team_id", ""),
-            )
-            if event.get("start"):
-                start_text = event["start"].astimezone(
-                    ZoneInfo(str(ctx.settings.get("timezone", "America/New_York")))
-                )
-                start_text = _s._clock_text(start_text)
-                subtitle = f"{subtitle} • {start_text}"
-            display_name = (
-                f"{_s._classification_label(classification_id)} • "
-                f"{event['display_name']} — {feed_label}"
-            )
             assigned = _s.assigned_channel_number(
                 classification_id,
                 classification_event_index,
@@ -320,42 +351,16 @@ def _build_generated_channels(ctx: ScanContext) -> None:
                 channels_per_event=ctx.block_size,
                 block_index=ctx.classification_blocks[classification_id],
             )
-            logo = _s._preferred_feed_logo(
-                event,
-                feed,
-                channel,
-                ctx.team_catalog,
+            generated.append(
+                _channel_for_feed(
+                    ctx,
+                    event,
+                    feed,
+                    classification_id=classification_id,
+                    group_title=group_title,
+                    assigned_number=assigned,
+                )
             )
-            source_channel_key = str(channel.get("url", "") or "")
-            channel_key = (
-                f"sports:{event['event_key']}:{feed_type}:{source_channel_key}"
-            )
-            event_start = event.get("start")
-            event_end = _s._event_end(event)
-            item = {
-                "channel_key": channel_key,
-                "source_channel_key": source_channel_key,
-                "event_key": event["event_key"],
-                "league_id": classification_id,
-                "display_name": display_name,
-                "subtitle": subtitle,
-                "feed_type": feed_type,
-                "assigned_number": assigned,
-                "group_title": group_title,
-                "url": source_channel_key,
-                "playback_url": _s.generated_stream_path(assigned),
-                "tvg_id": _s._generated_tvg_id(channel_key),
-                "source_tvg_id": str(channel.get("tvg_id", "") or ""),
-                "tvg_logo": logo,
-                "event_title": event.get("display_name", ""),
-                "event_start": event_start.isoformat() if event_start else None,
-                "event_end": event_end.isoformat() if event_end else None,
-                "is_replay": bool(event.get("is_replay")),
-                "epg_programme": _s._serialize_epg_programme(event),
-            }
-            item["epg_programme"]["_stream_candidates"] = feed.get("stream_candidates", [source_channel_key])
-            item["raw"] = _s._generated_raw(channel, item)
-            generated.append(item)
     if ctx.preserve_existing:
         generated = _generated.retain_partial_rows(ctx.db_path, generated)
     ctx.generated = generated
@@ -445,6 +450,27 @@ def _log_metrics(ctx: ScanContext) -> None:
     )
 
 
+def _used_blocks(ctx: ScanContext) -> list[dict]:
+    ordered_ids = sorted(
+        ctx.classification_ids, key=lambda league: ctx.classification_blocks[league]
+    )
+    blocks = []
+    for classification_id in ordered_ids:
+        index = ctx.classification_blocks[classification_id]
+        start = ctx.start_number + index * _s.LEAGUE_BLOCK_SIZE
+        blocks.append(
+            {
+                "id": classification_id,
+                "name": _s._classification_label(classification_id),
+                "index": index,
+                "events": ctx.event_positions[classification_id],
+                "start": start,
+                "end": start + _s.LEAGUE_BLOCK_SIZE - 1,
+            }
+        )
+    return blocks
+
+
 def _result_payload(ctx: ScanContext, message: str, malformed_count: int) -> dict:
     return {
         "ok": True,
@@ -491,25 +517,7 @@ def _result_payload(ctx: ScanContext, message: str, malformed_count: int) -> dic
                 1,
                 _s.LEAGUE_BLOCK_SIZE // max(1, ctx.block_size),
             ),
-            "used_blocks": [
-                {
-                    "id": classification_id,
-                    "name": _s._classification_label(classification_id),
-                    "index": ctx.classification_blocks[classification_id],
-                    "events": ctx.event_positions[classification_id],
-                    "start": ctx.start_number
-                    + ctx.classification_blocks[classification_id]
-                    * _s.LEAGUE_BLOCK_SIZE,
-                    "end": ctx.start_number
-                    + (ctx.classification_blocks[classification_id] + 1)
-                    * _s.LEAGUE_BLOCK_SIZE
-                    - 1,
-                }
-                for classification_id in sorted(
-                    ctx.classification_ids,
-                    key=lambda value: ctx.classification_blocks[value],
-                )
-            ],
+            "used_blocks": _used_blocks(ctx),
         },
     }
 

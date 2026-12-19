@@ -15,7 +15,7 @@ from media import browser, director, hls
 from settings import load_settings
 from playback import roku
 from sports.generated import generated_publish_lock, generated_stream_candidates
-from .http import json_error, no_cache
+from .http import json_error, no_cache, no_cache_strict
 from . import commercials
 from . import episode_test
 from . import breaking_bad
@@ -25,8 +25,25 @@ from . import movie_channels
 
 def custom_channel_insert_position(items):
     """Place custom TV after local/manual channels and before generated sports."""
-    return next((index for index,item in enumerate(items)
-        if str(item.get('play_url','')).startswith('/guide/play/sports/')),len(items))
+    for index, item in enumerate(items):
+        if str(item.get("play_url", "")).startswith("/guide/play/sports/"):
+            return index
+    return len(items)
+
+
+def _insert_custom_channels(items: list, epg_status: dict) -> None:
+    """Include Plex TV and movie schedules in both the lineup and its totals."""
+    channels = custom_channels.guide_items() + movie_channels.guide_items()
+    position = custom_channel_insert_position(items)
+    items[position:position] = channels
+    for channel in channels:
+        has_current = bool(channel["now"])
+        upcoming = channel["upcoming"]
+        programme_count = int(has_current) + len(upcoming)
+        epg_status["channel_count"] = epg_status.get("channel_count", 0) + 1
+        epg_status["matched_channels"] = epg_status.get("matched_channels", 0) + (programme_count > 0)
+        epg_status["current_channels"] = epg_status.get("current_channels", 0) + has_current
+        epg_status["programme_count"] = epg_status.get("programme_count", 0) + programme_count
 
 
 _ROKU_DIRECTOR_LOCK = threading.RLock()
@@ -80,12 +97,16 @@ def _resolve_guide_play_target(play_url: str) -> str:
     if value == breaking_bad.PLAY_URL:
         return breaking_bad.local_stream_url()
     if value.startswith(movie_channels.PLAY_PREFIX):
-        try: return movie_channels.local_url(value.removeprefix(movie_channels.PLAY_PREFIX))
-        except ValueError: return ''
-    custom = re.fullmatch(r'/guide/play/custom/([a-f0-9]{16})',value)
+        try:
+            return movie_channels.local_url(value.removeprefix(movie_channels.PLAY_PREFIX))
+        except ValueError:
+            return ""
+    custom = re.fullmatch(r"/guide/play/custom/([a-f0-9]{16})", value)
     if custom:
-        try: return custom_channels.local_url(custom.group(1))
-        except ValueError: return ''
+        try:
+            return custom_channels.local_url(custom.group(1))
+        except ValueError:
+            return ""
     if value == director.PLAY_URL:
         if not director.ENABLED:
             return ""
@@ -112,8 +133,10 @@ def _guide_sports_identity_number(value: str) -> int | None:
     identity = value.removeprefix(prefix)
     if not value.startswith(prefix) or not sports_map.ID_RE.fullmatch(identity):
         return None
-    return next((int(row['assigned_number']) for row in sports.generated_rows(core.DB_PATH)
-                 if row['tvg_id'] == identity), None)
+    for row in sports.generated_rows(core.DB_PATH):
+        if row["tvg_id"] == identity:
+            return int(row["assigned_number"])
+    return None
 
 
 def _resolve_guide_hls_targets(play_url: str):
@@ -173,6 +196,28 @@ def _resolve_roku_host(data: dict) -> tuple[str, str]:
     return roku.normalize_host(data.get("roku_host", "")), ""
 
 
+def _guide_hls_response(token: str, filename: str, receiver: str) -> Response:
+    """Keep playlists fresh while allowing short-lived segment caching."""
+    if request.method == "OPTIONS":
+        return _cast_cors(Response(status=204))
+    path = hls.safe_media_file(token, filename)
+    if path is None:
+        return _cast_cors(Response(
+            f"{receiver} stream not found.\n",
+            status=404,
+            content_type="text/plain; charset=utf-8",
+        ))
+    if filename == "stream.m3u8":
+        response = send_file(path, mimetype="application/x-mpegurl", conditional=True)
+        no_cache_strict(response)
+    else:
+        response = send_file(path, mimetype="video/mp2t", conditional=True)
+        response.headers["Cache-Control"] = "public, max-age=30"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Accel-Buffering"] = "no"
+    return _cast_cors(response)
+
+
 def register_guide_routes(app):
     @app.get('/api/guide/sports-map')
     def guide_sports_map():
@@ -183,9 +228,8 @@ def register_guide_routes(app):
     def guide_service_worker():
         response = app.send_static_file("js/guide-sw.js")
         response.mimetype = "application/javascript"
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Service-Worker-Allowed"] = "/guide"
-        return response
+        return no_cache(response)
 
     @app.get("/api/guide/config")
     def api_guide_config():
@@ -201,10 +245,9 @@ def register_guide_routes(app):
     @app.get("/api/guide/ping")
     def api_guide_ping():
         response = jsonify(ok=True, service="m3u-web-picker-v30-experiments", port=load_settings().external_port)
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-        return response
+        return no_cache(response)
 
     @app.get("/guide/play/restart/<identity>")
     def guide_play_restart(identity: str):
@@ -237,14 +280,7 @@ def register_guide_routes(app):
         if director.ENABLED:
             items.insert(0, director.guide_item())
         commercial = commercials.guide_item()
-        custom_items=custom_channels.guide_items()+movie_channels.guide_items()
-        custom_position=custom_channel_insert_position(items)
-        items[custom_position:custom_position]=custom_items
-        for custom in custom_items:
-            epg_status['channel_count'] = epg_status.get('channel_count',0)+1
-            epg_status['matched_channels'] = epg_status.get('matched_channels',0)+bool(custom['now'] or custom['upcoming'])
-            epg_status['current_channels'] = epg_status.get('current_channels',0)+bool(custom['now'])
-            epg_status['programme_count'] = epg_status.get('programme_count',0)+len(custom['upcoming'])+bool(custom['now'])
+        _insert_custom_channels(items, epg_status)
         if commercial:
             items.insert(0, commercial)
         response = jsonify(count=len(items), channels=items, epg=epg_status, lineup_revision=lineup_revision)
@@ -306,21 +342,19 @@ def register_guide_routes(app):
     def api_guide_roku_discover():
         settings = load_settings()
         lan_host = str(settings.lan_host or "").strip()
-        if not lan_host:
-            return no_cache(jsonify(ok=True, devices=[], saved_devices=roku_devices.list_saved(core.DB_PATH), subnet=""))
-        try:
-            devices = roku.discover_devices(lan_host)
-            devices = roku_devices.reconcile_discovered(core.DB_PATH, devices)
-        except ValueError as exc:
-            return no_cache(jsonify(ok=True, devices=[], saved_devices=roku_devices.list_saved(core.DB_PATH), subnet="", warning=str(exc)))
-        parts = lan_host.split(".")
-        subnet = ".".join(parts[:3]) + ".0/24" if len(parts) == 4 else ""
-        return no_cache(jsonify(
-            ok=True,
-            devices=devices,
-            saved_devices=roku_devices.list_saved(core.DB_PATH),
-            subnet=subnet,
-        ))
+        result = {"ok": True, "devices": [], "subnet": ""}
+        if lan_host:
+            try:
+                devices = roku.discover_devices(lan_host)
+                result["devices"] = roku_devices.reconcile_discovered(core.DB_PATH, devices)
+            except ValueError as exc:
+                result["warning"] = str(exc)
+            else:
+                parts = lan_host.split(".")
+                if len(parts) == 4:
+                    result["subnet"] = ".".join(parts[:3]) + ".0/24"
+        result["saved_devices"] = roku_devices.list_saved(core.DB_PATH)
+        return no_cache(jsonify(result))
 
     @app.post("/api/guide/roku/test")
     def api_guide_roku_test():
@@ -354,9 +388,10 @@ def register_guide_routes(app):
         media_origin = _guide_media_origin()
         if not media_origin:
             return json_error("LAN media relay is not configured.", 409)
+        host = ""
+        session = None
         try:
             host, requested_key = _resolve_roku_host(data)
-            session = None
             if direct_director:
                 from .remote import _manual_channel_payload
 
@@ -364,14 +399,15 @@ def register_guide_routes(app):
                 if director.safe_media_file("stream.m3u8") is None:
                     raise RuntimeError("Channel 0.2 did not become ready for Roku playback.")
                 playlist_path = director.STREAM_PATH
-                media_url = media_origin.rstrip("/") + playlist_path
-                with _ROKU_DIRECTOR_LOCK:
-                    _ROKU_DIRECTOR_RECEIVERS[host] = media_url
             else:
                 session = hls.start_session(targets, on_target=on_target)
                 playlist_path = f"/guide/roku/{session.token}/stream.m3u8"
-                media_url = media_origin.rstrip("/") + playlist_path
-                with _ROKU_DIRECTOR_LOCK:
+
+            media_url = media_origin.rstrip("/") + playlist_path
+            with _ROKU_DIRECTOR_LOCK:
+                if direct_director:
+                    _ROKU_DIRECTOR_RECEIVERS[host] = media_url
+                else:
                     _ROKU_DIRECTOR_RECEIVERS.pop(host, None)
             roku.launch_dev(host, media_url)
             try:
@@ -380,12 +416,12 @@ def register_guide_routes(app):
                 info = {"name": "Roku"}
             key = roku_devices.device_key(info) or requested_key
             saved = roku_devices.get_saved(core.DB_PATH, key) if key else None
-            if saved and info.get("device_id") or saved and info.get("serial_number"):
+            if saved and (info.get("device_id") or info.get("serial_number")):
                 saved = roku_devices.save_device(core.DB_PATH, host, info)
         except (ValueError, RuntimeError) as exc:
             with _ROKU_DIRECTOR_LOCK:
-                _ROKU_DIRECTOR_RECEIVERS.pop(locals().get("host", ""), None)
-            if "session" in locals() and session is not None:
+                _ROKU_DIRECTOR_RECEIVERS.pop(host, None)
+            if session is not None:
                 hls.stop_session(session.token)
             return json_error(exc, 502)
         response = jsonify(
@@ -425,51 +461,17 @@ def register_guide_routes(app):
 
     @app.route("/guide/roku/<token>/<filename>", methods=["GET", "HEAD", "OPTIONS"])
     def guide_roku_hls(token: str, filename: str):
-        if request.method == "OPTIONS":
-            return _cast_cors(Response(status=204))
-        path = hls.safe_media_file(token, filename)
-        if path is None:
-            return _cast_cors(Response("Roku stream not found.\n", status=404, content_type="text/plain; charset=utf-8"))
-        if filename == "stream.m3u8":
-            response = send_file(path, mimetype="application/x-mpegurl", conditional=True)
-            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
-        else:
-            response = send_file(path, mimetype="video/mp2t", conditional=True)
-            response.headers["Cache-Control"] = "public, max-age=30"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Accel-Buffering"] = "no"
-        return _cast_cors(response)
+        return _guide_hls_response(token, filename, "Roku")
 
     @app.route("/guide/cast/<token>/<filename>", methods=["GET", "HEAD", "OPTIONS"])
     def guide_cast_hls(token: str, filename: str):
-        if request.method == "OPTIONS":
-            return _cast_cors(Response(status=204))
-        path = hls.safe_media_file(token, filename)
-        if path is None:
-            return _cast_cors(Response("Cast stream not found.\n", status=404, content_type="text/plain; charset=utf-8"))
-        if filename == "stream.m3u8":
-            response = send_file(path, mimetype="application/x-mpegurl", conditional=True)
-            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
-        else:
-            response = send_file(path, mimetype="video/mp2t", conditional=True)
-            response.headers["Cache-Control"] = "public, max-age=30"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Accel-Buffering"] = "no"
-        return _cast_cors(response)
+        return _guide_hls_response(token, filename, "Cast")
 
     @app.get("/guide/stream/manual/<token>")
     def guide_manual_stream(token: str):
         target = core.manual_stream_target(token)
         if target:
-            response = redirect(target, code=307)
-            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
-            return response
+            return no_cache_strict(redirect(target, code=307))
         return Response("Curated stream not found.\n", status=404, content_type="text/plain; charset=utf-8")
 
     @app.get("/guide/play/manual/<token>")

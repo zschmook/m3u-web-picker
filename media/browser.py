@@ -3,7 +3,7 @@ from __future__ import annotations
 import subprocess
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from flask import Response, request, stream_with_context
 
@@ -19,6 +19,39 @@ import stream_monitor
 
 AUDIO_RECONNECT_ATTEMPTS = 3
 AUDIO_RECONNECT_DELAY_SECONDS = 1.0
+
+
+def _video_command(
+    target: str, *, remux_only: bool, input_headers: dict[str, str] | None
+) -> list[str]:
+    if remux_only:
+        # Generated channels already share an A/V clock across programme/ad handoffs.
+        args = fragmented_mp4_copy_args(target)
+    else:
+        args = normalized_live_input_args(target, input_headers=input_headers)
+    return args + [
+        "-f", "mp4",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-frag_duration", "1000000",
+        "pipe:1",
+    ]
+
+
+def _set_playback_headers(response: Response, *, audio_only: bool, finite: bool) -> None:
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    response.headers["X-Accel-Buffering"] = "no"
+    if audio_only:
+        filename = "live.mp3"
+    else:
+        filename = "movie.mp4" if finite else "live.mp4"
+    response.headers["Content-Disposition"] = f'inline; filename="{filename}"'
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Range, Content-Type"
+    response.headers["Access-Control-Expose-Headers"] = "Content-Type"
 
 
 def response_for(
@@ -42,29 +75,8 @@ def response_for(
         if audio_only:
             target = prefer_live_playlist(target)
             command = audio_only_mp3_args(target)
-        elif remux_only:
-            # Generated local channels are already normalized to H.264/AAC.
-            # Preserve their shared A/V clock across programme/ad handoffs
-            # instead of independently timestamping both tracks a second time.
-            command = fragmented_mp4_copy_args(target) + [
-                "-f",
-                "mp4",
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof",
-                "-frag_duration",
-                "1000000",
-                "pipe:1",
-            ]
         else:
-            command = normalized_live_input_args(target, input_headers=input_headers) + [
-                "-f",
-                "mp4",
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof",
-                "-frag_duration",
-                "1000000",
-                "pipe:1",
-            ]
+            command = _video_command(target, remux_only=remux_only, input_headers=input_headers)
     except RuntimeError as exc:
         media_pipeline.release_session(session_token)
         return Response(
@@ -96,7 +108,7 @@ def response_for(
     stopped = False
     cleaned_up = False
     stream_state_lock = threading.Lock()
-    stream_state = {"bytes_sent": 0}
+    bytes_sent = 0
     stderr_tail: deque[str] = deque(maxlen=80)
 
     def error_detail(fallback: str) -> str:
@@ -109,7 +121,7 @@ def response_for(
                 detail = detail.replace(str(value), "[redacted]")
         return detail or fallback
 
-    def drain_errors(worker) -> None:
+    def drain_errors(worker: subprocess.Popen) -> None:
         if worker.stderr is None:
             return
         try:
@@ -124,19 +136,22 @@ def response_for(
         except (OSError, ValueError):
             pass
 
-    if process.stderr is not None:
+    def start_error_reader(worker: subprocess.Popen) -> None:
         threading.Thread(
             target=drain_errors,
-            args=(process,),
+            args=(worker,),
             name=f"browser-{media_label}-errors",
             daemon=True,
         ).start()
+
+    if process.stderr is not None:
+        start_error_reader(process)
 
         def watch_startup() -> None:
             if watcher_stop.wait(12.0):
                 return
             with stream_state_lock:
-                empty = stream_state["bytes_sent"] == 0
+                empty = bytes_sent == 0
             if empty:
                 media_pipeline.record_output_error(
                     output_name,
@@ -168,16 +183,12 @@ def response_for(
         try:
             terminate(process)
         finally:
-            if process.stdout is not None:
-                try:
-                    process.stdout.close()
-                except Exception:
-                    pass
-            if process.stderr is not None:
-                try:
-                    process.stderr.close()
-                except Exception:
-                    pass
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
             media_pipeline.release_session(session_token)
             notify_stop()
 
@@ -203,10 +214,7 @@ def response_for(
             except OSError:
                 return False
             if process.stderr is not None:
-                threading.Thread(
-                    target=drain_errors, args=(process,),
-                    name="browser-audio-errors", daemon=True,
-                ).start()
+                start_error_reader(process)
             return True
 
     if callable(client_disconnected):
@@ -224,11 +232,11 @@ def response_for(
             daemon=True,
         ).start()
 
-    def generate():
+    def generate() -> Iterator[bytes]:
+        nonlocal bytes_sent
         source_ended = False
         client_gone = False
         empty_retries = 0
-        attempt_had_audio = False
         try:
             if process.stdout is None:
                 return
@@ -237,41 +245,40 @@ def response_for(
                     client_gone = True
                     break
                 chunk = process.stdout.read(64 * 1024)
-                if not chunk:
-                    source_ended = not watcher_stop.is_set() and not (
-                        callable(client_disconnected) and client_disconnected()
-                    )
-                    if audio_only and source_ended and remote_source:
-                        # Protocol reconnect flags cannot recover every demuxer
-                        # EOF (for example a provider's completed HLS window).
-                        # Keep the listener's HTTP response open while reopening
-                        # the live source. Bound retries if it produces nothing.
-                        if attempt_had_audio:
-                            empty_retries = 0
-                        if empty_retries < AUDIO_RECONNECT_ATTEMPTS:
-                            delay = AUDIO_RECONNECT_DELAY_SECONDS * (2 ** empty_retries)
-                            if watcher_stop.wait(delay):
-                                break
-                            if callable(client_disconnected) and client_disconnected():
-                                source_ended = False
-                                break
-                            if restart_audio_process():
-                                empty_retries += 1
-                                attempt_had_audio = False
-                                source_ended = False
-                                continue
+                if chunk:
+                    if audio_only:
+                        empty_retries = 0
+                    with stream_state_lock:
+                        first_chunk = bytes_sent == 0
+                        bytes_sent += len(chunk)
+                    if first_chunk:
+                        media_pipeline.clear_output_error(output_name)
+                    yield chunk
+                    continue
+
+                source_ended = not watcher_stop.is_set() and not (
+                    callable(client_disconnected) and client_disconnected()
+                )
+                if not (audio_only and source_ended and remote_source):
                     break
-                if audio_only:
-                    attempt_had_audio = True
-                with stream_state_lock:
-                    first_chunk = stream_state["bytes_sent"] == 0
-                    stream_state["bytes_sent"] += len(chunk)
-                if first_chunk:
-                    media_pipeline.clear_output_error(output_name)
-                yield chunk
+
+                # A provider can close a live HLS window. Keep the same HTTP
+                # response open, limiting retries only while no audio arrives.
+                if empty_retries >= AUDIO_RECONNECT_ATTEMPTS:
+                    break
+                delay = AUDIO_RECONNECT_DELAY_SECONDS * (2 ** empty_retries)
+                if watcher_stop.wait(delay):
+                    break
+                if callable(client_disconnected) and client_disconnected():
+                    source_ended = False
+                    break
+                if not restart_audio_process():
+                    break
+                empty_retries += 1
+                source_ended = False
         finally:
             with stream_state_lock:
-                empty = stream_state["bytes_sent"] == 0
+                empty = bytes_sent == 0
             failed = (empty and not watcher_stop.is_set()) or (
                 not finite and remote_source and source_ended
             )
@@ -290,21 +297,13 @@ def response_for(
         content_type="audio/mpeg" if audio_only else "video/mp4",
         direct_passthrough=True,
     )
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-    response.headers["X-Accel-Buffering"] = "no"
-    response.headers["Content-Disposition"] = (
-        'inline; filename="live.mp3"'
-        if audio_only
-        else ('inline; filename="movie.mp4"' if finite else 'inline; filename="live.mp4"')
-    )
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Range, Content-Type"
-    response.headers["Access-Control-Expose-Headers"] = "Content-Type"
+    _set_playback_headers(response, audio_only=audio_only, finite=finite)
     response.call_on_close(cleanup_process)
-    stream_monitor.attach(response, monitor_target, 'passthrough' if remux_only else 'encoding',
-                          'MP3' if audio_only else 'MP4', session_token)
+    stream_monitor.attach(
+        response,
+        monitor_target,
+        "passthrough" if remux_only else "encoding",
+        "MP3" if audio_only else "MP4",
+        session_token,
+    )
     return response

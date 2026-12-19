@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -17,21 +16,32 @@ import traceback
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable
+from zoneinfo import ZoneInfo
 
 import sports
 import app_config
 import dvr
 import commercial_lab_rotation
-from channel_availability import availability, candidate_urls
 from backup import create_database_backup
+from channel_availability import availability, candidate_urls
 from database import connect as connect_database
-from settings import SETTINGS
+# Keep the existing core.Entry and EXTINF helpers available to callers.
+from m3u_playlist import (
+    Entry as Entry,
+    apply_channel_number,
+    channel_key,
+    legacy_channel_key,
+    make_channel,
+    parse_extinf_attributes as parse_extinf_attributes,
+    parse_m3u_text,
+    rewrite_extinf_attr as rewrite_extinf_attr,
+)
+from public_epg_compat import filter_public_epg_file
 from runtime_state import RUNTIME_STATE
+from settings import SETTINGS
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -68,7 +78,7 @@ PROVIDER_CHANNEL_WARNING = SETTINGS.provider_channel_warning
 MAX_PROVIDER_PLAYLIST_BYTES = SETTINGS.max_provider_playlist_bytes
 MAX_PROVIDER_JSON_BYTES = SETTINGS.max_provider_json_bytes
 
-channels: List[dict] = []
+channels: list[dict] = []
 selected_ids: set[int] = set()
 last_source_url = ""
 last_refresh: str | None = None
@@ -194,21 +204,6 @@ def _provider_progress_complete(channel_count: int, detail: str = "") -> None:
     )
 
 
-@dataclass
-class Entry:
-    id: int
-    name: str
-    group: str
-    url: str
-    raw: list[str]
-    tvg_id: str = ""
-    tvg_name: str = ""
-    tvg_logo: str = ""
-    tvg_chno: str = ""
-    attrs: dict[str, str] | None = None
-    is_sports_generated: bool = False
-
-
 def db_connect() -> sqlite3.Connection:
     conn = connect_database(DB_PATH)
     sports.init_db(DB_PATH)
@@ -228,63 +223,6 @@ def unique_slug(conn: sqlite3.Connection, name: str) -> str:
         slug = f"{base}-{index}"
         index += 1
     return slug
-
-
-def legacy_channel_key(channel: dict) -> str:
-    """Return the pre-v21.9 manual identity used by existing databases."""
-    return str(channel.get("url", "") or "").strip()
-
-
-def channel_key(channel: dict) -> str:
-    """Return a stable manual-channel identity that is independent of sports rows.
-
-    Older releases keyed manual selections only by stream URL. That collapses
-    distinct provider rows which happen to share a stream and makes a saved
-    manual channel vulnerable to being resolved as another row after refresh.
-    Manual rows now have their own namespace and include provider metadata in
-    the identity. Generated sports rows are never passed through this key.
-    """
-    existing = str(channel.get("key", "") or "").strip()
-    if existing.startswith("manual:"):
-        return existing
-    parts = [
-        legacy_channel_key(channel),
-        str(channel.get("tvg_id", "") or "").strip(),
-        str(channel.get("tvg_chno", "") or "").strip(),
-        str(channel.get("name", "") or "").strip(),
-        str(channel.get("group", "") or "").strip(),
-    ]
-    if not any(parts):
-        return ""
-    digest = hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
-    return f"manual:{digest}"
-
-
-def parse_extinf_attributes(line: str) -> dict[str, str]:
-    return {
-        key: value
-        for key, value in re.findall(r'([A-Za-z0-9_-]+)="([^"]*)"', line)
-    }
-
-
-def rewrite_extinf_attr(line: str, key: str, value: str) -> str:
-    if not line.startswith("#EXTINF"):
-        return line
-    escaped = str(value).replace('"', "'")
-    if re.search(rf'{re.escape(key)}="[^"]*"', line):
-        return re.sub(rf'{re.escape(key)}="[^"]*"', f'{key}="{escaped}"', line)
-    if "," in line:
-        left, right = line.rsplit(",", 1)
-        return f'{left} {key}="{escaped}",{right}'
-    return f'{line} {key}="{escaped}"'
-
-
-def apply_channel_number(channel: dict, number: int) -> list[str]:
-    raw = list(channel.get("raw", []))
-    if not raw:
-        return raw
-    raw[0] = rewrite_extinf_attr(raw[0], "tvg-chno", str(number))
-    return raw
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -350,107 +288,88 @@ def _match_saved_manual_row(row: sqlite3.Row, claimed: set[int]) -> dict | None:
     return max(candidates, key=score)
 
 
+def _manual_channel_values(channel: dict) -> tuple[str, str, str, str, str]:
+    """Columns shared by saved selections and group membership, in SQL order."""
+    return (
+        channel_key(channel),
+        str(channel.get("name") or ""),
+        str(channel.get("group") or ""),
+        legacy_channel_key(channel),
+        str(channel.get("tvg_id") or ""),
+    )
+
+
+def _migrate_selection_keys(conn: sqlite3.Connection) -> int:
+    claimed: set[int] = set()
+    rebuilt = []
+    migrated = 0
+    for row in _selection_rows(conn):
+        channel = _match_saved_manual_row(row, claimed)
+        if channel is None:
+            # Offline channels retain their saved metadata and position.
+            values = tuple(str(row[key] or "") for key in ("key", "name", "group_title", "url", "tvg_id"))
+        else:
+            claimed.add(int(channel["id"]))
+            values = _manual_channel_values(channel)
+            if values[0] != str(row["key"] or ""):
+                migrated += 1
+        rebuilt.append((*values, row["sort_order"]))
+
+    if migrated:
+        conn.execute("DELETE FROM selections")
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO selections
+                (key, name, group_title, url, tvg_id, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            rebuilt,
+        )
+    return migrated
+
+
+def _migrate_group_keys(conn: sqlite3.Connection) -> int:
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        """
+        SELECT group_id, channel_key AS key, name, group_title, url, tvg_id
+        FROM group_channels
+        """
+    ).fetchall()
+    rebuilt = []
+    migrated = 0
+    for row in rows:
+        # A channel can belong to multiple groups. Don't share the claimed set.
+        channel = _match_saved_manual_row(row, set())
+        if channel is None:
+            rebuilt.append(tuple(row))
+            continue
+        values = _manual_channel_values(channel)
+        rebuilt.append((row["group_id"], *values))
+        if values[0] != str(row["key"] or ""):
+            migrated += 1
+
+    if migrated:
+        conn.execute("DELETE FROM group_channels")
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO group_channels
+                (group_id, channel_key, name, group_title, url, tvg_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            rebuilt,
+        )
+    return migrated
+
+
 def migrate_saved_manual_keys() -> int:
-    """Upgrade URL-only selection/group keys without dropping manual channels."""
+    """Upgrade URL-only selection and group keys in the same transaction."""
     if not channels:
         return 0
     conn = db_connect()
-    migrated = 0
     try:
-        rows = _selection_rows(conn)
-        claimed: set[int] = set()
-        rebuilt: list[tuple[str, str, str, str, str, int | None]] = []
-        changed = False
-        for row in rows:
-            channel = _match_saved_manual_row(row, claimed)
-            if channel is None:
-                rebuilt.append(
-                    (
-                        str(row["key"] or ""),
-                        str(row["name"] or ""),
-                        str(row["group_title"] or ""),
-                        str(row["url"] or ""),
-                        str(row["tvg_id"] or ""),
-                        row["sort_order"],
-                    )
-                )
-                continue
-            claimed.add(int(channel["id"]))
-            new_key = channel_key(channel)
-            rebuilt.append(
-                (
-                    new_key,
-                    str(channel.get("name", "") or ""),
-                    str(channel.get("group", "") or ""),
-                    legacy_channel_key(channel),
-                    str(channel.get("tvg_id", "") or ""),
-                    row["sort_order"],
-                )
-            )
-            if new_key != str(row["key"] or ""):
-                changed = True
-                migrated += 1
-
-        if changed:
-            conn.execute("DELETE FROM selections")
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO selections
-                    (key, name, group_title, url, tvg_id, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                rebuilt,
-            )
-
-        group_rows = conn.execute(
-            """
-            SELECT group_id, channel_key, name, group_title, url, tvg_id
-            FROM group_channels
-            """
-        ).fetchall()
-        group_rebuilt = []
-        group_changed = False
-        for group_row in group_rows:
-            row_dict = {
-                "key": group_row[1],
-                "name": group_row[2],
-                "group_title": group_row[3],
-                "url": group_row[4],
-                "tvg_id": group_row[5],
-            }
-            # sqlite.Row-like adapter for the shared resolver.
-            class SavedRow(dict):
-                def __getitem__(self, key):
-                    return self.get(key)
-            channel = _match_saved_manual_row(SavedRow(row_dict), set())
-            if channel is None:
-                group_rebuilt.append(tuple(group_row))
-                continue
-            new_key = channel_key(channel)
-            group_rebuilt.append(
-                (
-                    group_row[0],
-                    new_key,
-                    str(channel.get("name", "") or ""),
-                    str(channel.get("group", "") or ""),
-                    legacy_channel_key(channel),
-                    str(channel.get("tvg_id", "") or ""),
-                )
-            )
-            if new_key != str(group_row[1] or ""):
-                group_changed = True
-                migrated += 1
-
-        if group_changed:
-            conn.execute("DELETE FROM group_channels")
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO group_channels
-                    (group_id, channel_key, name, group_title, url, tvg_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                group_rebuilt,
-            )
+        migrated = _migrate_selection_keys(conn)
+        migrated += _migrate_group_keys(conn)
         conn.commit()
         return migrated
     finally:
@@ -473,15 +392,16 @@ def save_selected_channels_to_db(selected_channels: list[dict], *, preserve_miss
             row[0]: row[1]
             for row in conn.execute("SELECT key, sort_order FROM selections").fetchall()
         }
-        next_order = max(
-            [order for order in existing_order.values() if order is not None] or [-1]
-        ) + 1
+        positions = (order for order in existing_order.values() if order is not None)
+        next_order = max(positions, default=-1) + 1
 
         if preserve_missing:
             # A refresh must not erase saved rows absent from the new catalog.
             # Only currently loaded rows can have been explicitly deselected.
-            conn.executemany("DELETE FROM selections WHERE key = ?",
-                             [(channel_key(channel),) for channel in manual_channel_catalog()])
+            conn.executemany(
+                "DELETE FROM selections WHERE key = ?",
+                [(channel_key(channel),) for channel in manual_channel_catalog()],
+            )
         else:
             conn.execute("DELETE FROM selections")
         for channel in selected_channels:
@@ -571,13 +491,18 @@ def manual_selection_revision() -> str:
 
 def curated_lineup_revision() -> str:
     """Identify server-side lineup changes for connected Guide clients."""
-    generated = [(row.get("tvg_id"), row.get("assigned_number"), row.get("display_name"), row.get("generated_at"))
-                 for row in sports.generated_rows(DB_PATH)]
+    generated = [
+        (row.get("tvg_id"), row.get("assigned_number"), row.get("display_name"), row.get("generated_at"))
+        for row in sports.generated_rows(DB_PATH)
+    ]
     # Plex catalogs still use server-side files. Track their changes without
     # copying those records into browser storage.
     files = []
-    for name in ("custom-channels/channels.json", "custom-channels/settings.json",
-                 "custom-channels/movies/channels.json"):
+    for name in (
+        "custom-channels/channels.json",
+        "custom-channels/settings.json",
+        "custom-channels/movies/channels.json",
+    ):
         try:
             metadata = (DATA_DIR / name).stat()
             files.append((name, metadata.st_mtime_ns, metadata.st_size))
@@ -587,8 +512,13 @@ def curated_lineup_revision() -> str:
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
-def save_manual_selection(keys: list[str], revision: str, *, exclude_sd: bool = False,
-                          require_one: bool = False) -> int:
+def save_manual_selection(
+    keys: list[str],
+    revision: str,
+    *,
+    exclude_sd: bool = False,
+    require_one: bool = False,
+) -> int:
     """Commit an explicit channel edit; exports never commit cached selections."""
     with state_lock:
         if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
@@ -635,12 +565,7 @@ def save_channel_order(keys: list[str]) -> int:
 def apply_saved_selections_to_loaded_channels() -> None:
     global selected_ids
     migrate_saved_manual_keys()
-    saved_keys = load_selected_keys_from_db()
-    selected_ids = {
-        int(channel["id"])
-        for channel in manual_channel_catalog()
-        if channel_key(channel) in saved_keys
-    }
+    selected_ids = selected_manual_ids()
 
 
 def normalize_provider_id(value: str) -> str:
@@ -858,7 +783,8 @@ def restore_config() -> None:
         master_refresh_time = "03:00"
     last_master_update = master.get("last_update") or None
     try:
-        last_master_duration_seconds = float(master.get("last_duration_seconds")) if master.get("last_duration_seconds") is not None else None
+        duration = master.get("last_duration_seconds")
+        last_master_duration_seconds = float(duration) if duration is not None else None
     except (TypeError, ValueError):
         last_master_duration_seconds = None
     last_master_trigger = str(master.get("last_trigger") or "").strip() or None
@@ -932,58 +858,15 @@ def restore_config() -> None:
             item.setdefault("last_refresh", None)
             item.setdefault("last_error", None)
             item.setdefault("channel_count", 0)
-            item.setdefault("deferred", item.get("role") == "fallback" and not provider_cache_path(str(item.get("id", ""))).exists())
+            item.setdefault(
+                "deferred",
+                item["role"] == "fallback" and not provider_cache_path(str(item["id"])).exists(),
+            )
             item.setdefault("warning", None)
         _renumber_provider_priorities()
         primary = primary_provider_source()
 
     last_source_url = provider_playlist_url(primary) if primary else (legacy_url if source_mode == "url" else "")
-
-
-def parse_m3u_text(text: str) -> list[dict]:
-    lines = text.splitlines()
-    parsed: list[Entry] = []
-    current: list[str] = []
-    name = ""
-    group = ""
-    attrs: dict[str, str] = {}
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("#EXTINF"):
-            current = [stripped]
-            name = stripped.rsplit(",", 1)[1].strip() if "," in stripped else ""
-            attrs = parse_extinf_attributes(stripped)
-            group = attrs.get("group-title", "")
-            continue
-        if current and stripped.startswith("#"):
-            current.append(stripped)
-            continue
-        if current and not stripped.startswith("#"):
-            current.append(stripped)
-            parsed.append(
-                Entry(
-                    id=len(parsed),
-                    name=name or stripped,
-                    group=group,
-                    url=stripped,
-                    raw=current.copy(),
-                    tvg_id=attrs.get("tvg-id", ""),
-                    tvg_name=attrs.get("tvg-name", ""),
-                    tvg_logo=attrs.get("tvg-logo", ""),
-                    tvg_chno=attrs.get("tvg-chno", ""),
-                    attrs=dict(attrs),
-                )
-            )
-            current = []
-            attrs = {}
-
-    output = [asdict(entry) for entry in parsed]
-    for channel in output:
-        channel["key"] = channel_key(channel)
-    return output
 
 
 def download_url_bytes(
@@ -1205,6 +1088,58 @@ def _xtream_stream_url(source: dict, stream_id: object) -> str:
     return f"{base}/live/{username}/{password}/{stream_id}.{output}"
 
 
+def _xtream_live_categories(source: dict, cancel_check) -> dict[str, str]:
+    """Category names are optional. Use each stream's own group on failure."""
+    try:
+        payload = _download_json(
+            _xtream_api_url(source, "get_live_categories"),
+            timeout=30,
+            max_bytes=8 * 1024 * 1024,
+            cancel_check=cancel_check,
+        )
+        if not isinstance(payload, list):
+            return {}
+        return {
+            str(item.get("category_id", "")): str(item.get("category_name") or "Live TV")
+            for item in payload
+            if isinstance(item, dict)
+        }
+    except Exception:
+        return {}
+
+
+def _xtream_live_channel(
+    source: dict, item: object, categories: dict[str, str], index: int
+) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    stream_type = str(item.get("stream_type", "live") or "live").strip().lower()
+    if stream_type and stream_type not in {"live", "created_live"}:
+        return None
+    stream_id = item.get("stream_id")
+    name = str(item.get("name", "") or "").strip()
+    if stream_id in {None, ""} or not name:
+        return None
+    category_id = str(item.get("category_id", "") or "")
+    group = categories.get(category_id) or str(item.get("category_name", "") or "Live TV")
+    tvg_id = str(item.get("epg_channel_id", "") or item.get("tvg_id", "") or "")
+    tvg_logo = str(item.get("stream_icon", "") or "")
+    tvg_chno = str(item.get("num", "") or "")
+    stream_url = _xtream_stream_url(source, stream_id)
+    attrs = {
+        "tvg-id": tvg_id,
+        "tvg-name": name,
+        "tvg-logo": tvg_logo,
+        "group-title": group,
+    }
+    if tvg_chno:
+        attrs["tvg-chno"] = tvg_chno
+
+    attributes = " ".join(f'{key}="{_m3u_attribute(value)}"' for key, value in attrs.items())
+    raw = [f"#EXTINF:-1 {attributes},{name}", stream_url]
+    return make_channel(index, name, attrs, raw)
+
+
 def xtream_live_playlist(source: dict, cancel_check=None) -> tuple[str, list[dict]]:
     _provider_progress_update("Downloading Xtream live-stream list")
     payload = _download_json(
@@ -1223,22 +1158,7 @@ def xtream_live_playlist(source: dict, cancel_check=None) -> tuple[str, list[dic
         channel_count=len(payload),
         detail=f"{len(payload):,} live streams reported",
     )
-    categories: dict[str, str] = {}
-    try:
-        category_payload = _download_json(
-            _xtream_api_url(source, "get_live_categories"),
-            timeout=30,
-            max_bytes=8 * 1024 * 1024,
-            cancel_check=cancel_check,
-        )
-        if isinstance(category_payload, list):
-            categories = {
-                str(item.get("category_id", "")): str(item.get("category_name", "") or "Live TV")
-                for item in category_payload
-                if isinstance(item, dict)
-            }
-    except Exception:
-        categories = {}
+    categories = _xtream_live_categories(source, cancel_check)
 
     _provider_progress_update(
         "Building live-only playlist",
@@ -1249,56 +1169,12 @@ def xtream_live_playlist(source: dict, cancel_check=None) -> tuple[str, list[dic
     for item in payload:
         if cancel_check and cancel_check():
             raise sports.ScanCancelled("Sports update cancelled. Existing sports channels were kept.")
-        if not isinstance(item, dict):
+        channel = _xtream_live_channel(source, item, categories, len(parsed))
+        if channel is None:
             continue
-        stream_type = str(item.get("stream_type", "live") or "live").strip().lower()
-        if stream_type and stream_type not in {"live", "created_live"}:
-            continue
-        stream_id = item.get("stream_id")
-        name = str(item.get("name", "") or "").strip()
-        if stream_id in {None, ""} or not name:
-            continue
-        category_id = str(item.get("category_id", "") or "")
-        group = categories.get(category_id) or str(item.get("category_name", "") or "Live TV")
-        tvg_id = str(item.get("epg_channel_id", "") or item.get("tvg_id", "") or "")
-        tvg_logo = str(item.get("stream_icon", "") or "")
-        tvg_chno = str(item.get("num", "") or "")
-        stream_url = _xtream_stream_url(source, stream_id)
-        attrs = {
-            "tvg-id": tvg_id,
-            "tvg-name": name,
-            "tvg-logo": tvg_logo,
-            "group-title": group,
-        }
-        if tvg_chno:
-            attrs["tvg-chno"] = tvg_chno
-        extinf = (
-            '#EXTINF:-1 '
-            f'tvg-id="{_m3u_attribute(tvg_id)}" '
-            f'tvg-name="{_m3u_attribute(name)}" '
-            f'tvg-logo="{_m3u_attribute(tvg_logo)}" '
-            f'group-title="{_m3u_attribute(group)}"'
-        )
-        if tvg_chno:
-            extinf += f' tvg-chno="{_m3u_attribute(tvg_chno)}"'
-        extinf += f",{name}"
-        raw = [extinf, stream_url]
-        channel = {
-            "id": len(parsed),
-            "name": name,
-            "group": group,
-            "url": stream_url,
-            "raw": raw,
-            "tvg_id": tvg_id,
-            "tvg_name": name,
-            "tvg_logo": tvg_logo,
-            "tvg_chno": tvg_chno,
-            "attrs": attrs,
-            "is_sports_generated": False,
-        }
-        channel["key"] = channel_key(channel)
         parsed.append(channel)
-        lines.extend(raw)
+        lines.extend(channel["raw"])
+
     if not parsed:
         raise ValueError("Xtream live-stream endpoint returned no usable live channels.")
     if len(parsed) > MAX_PROVIDER_CHANNELS:
@@ -1333,6 +1209,53 @@ def load_provider_playlist(source: dict, cancel_check=None) -> tuple[str, list[d
     _provider_progress_update("Checking playlist size")
     parsed = validate_m3u_text(text)
     return text, parsed
+
+
+def _probe_xtream_api(source: dict) -> None:
+    """Record a usable API login and reject an explicit credential refusal."""
+    _provider_progress_update("Probing Xtream authentication")
+    api_url = _xtream_api_url(source)
+    try:
+        raw = _download_probe_bytes(api_url, accept="application/json,*/*")
+        payload = json.loads(raw.decode("utf-8-sig", errors="replace"))
+        if not _xtream_auth_is_valid(payload):
+            user_info = payload.get("user_info") if isinstance(payload, dict) else None
+            if isinstance(user_info, dict) and str(user_info.get("auth", "")) in {"0", "False", "false"}:
+                raise ValueError("Xtream authentication was rejected by the provider.")
+            raise ValueError("The provider did not return a valid Xtream authentication response.")
+        source["xtream_api"] = True
+        _apply_xtream_account_metadata(source, payload)
+    except ValueError as exc:
+        if "rejected" in str(exc).lower():
+            raise
+    except Exception:
+        # Some panels only expose a compatible M3U endpoint.
+        return
+
+
+def _probe_xtream_playlist(source: dict) -> None:
+    _provider_progress_update("Probing Xtream-compatible M3U endpoint")
+    api_error = None
+    for output in ("ts", "m3u8"):
+        source["output"] = output
+        try:
+            _probe_m3u_header(provider_playlist_url(source))
+            return
+        except Exception as exc:
+            api_error = exc
+    safe = redact_url_credentials(str(api_error or "Unknown provider error"))
+    raise ValueError(f"Xtream login could not be validated: {safe}")
+
+
+def _probe_deferred_provider(source: dict) -> None:
+    if source["kind"] == "xtream":
+        if not source["xtream_api"]:
+            _probe_xtream_playlist(source)
+        _provider_progress_complete(0, "Saved for live-only loading during Master Update.")
+    else:
+        _provider_progress_update("Probing direct M3U source")
+        _probe_m3u_header(source["url"])
+        _provider_progress_complete(0, "Saved for loading during Master Update.")
 
 
 def detect_provider_source(
@@ -1395,60 +1318,23 @@ def detect_provider_source(
                     "password": clean_password,
                 }
             )
-            _provider_progress_update("Probing Xtream authentication")
-            api_url = _xtream_api_url(source)
-            api_error: Exception | None = None
-            try:
-                raw = _download_probe_bytes(api_url, accept="application/json,*/*")
-                payload = json.loads(raw.decode("utf-8-sig", errors="replace"))
-                if not _xtream_auth_is_valid(payload):
-                    user_info = payload.get("user_info") if isinstance(payload, dict) else None
-                    if isinstance(user_info, dict) and str(user_info.get("auth", "")) in {"0", "False", "false"}:
-                        raise ValueError("Xtream authentication was rejected by the provider.")
-                    raise ValueError("The provider did not return a valid Xtream authentication response.")
-                source["xtream_api"] = True
-                _apply_xtream_account_metadata(source, payload)
-            except ValueError as exc:
-                if "rejected" in str(exc).lower():
-                    raise
-                api_error = exc
-            except Exception as exc:
-                api_error = exc
-
-            if not load_channels:
-                if not source["xtream_api"]:
-                    _provider_progress_update("Probing Xtream-compatible M3U endpoint")
-                    for output in ("ts", "m3u8"):
-                        source["output"] = output
-                        try:
-                            _probe_m3u_header(provider_playlist_url(source))
-                            break
-                        except Exception as exc:
-                            api_error = exc
-                    else:
-                        safe = redact_url_credentials(str(api_error or "Unknown provider error"))
-                        raise ValueError(f"Xtream login could not be validated: {safe}")
-                _provider_progress_complete(0, "Saved for live-only loading during Master Update.")
-                return source, "", []
-
-            text, parsed = load_provider_playlist(source)
-            source["channel_count"] = len(parsed)
-            if len(parsed) >= PROVIDER_CHANNEL_WARNING:
-                source["warning"] = f"Large live channel set: {len(parsed):,} channels."
-            _provider_progress_complete(len(parsed), "Live-only channels loaded." if source.get("xtream_api") else "Capped M3U loaded.")
-            return source, text, parsed
+            _probe_xtream_api(source)
 
         if not load_channels:
-            _provider_progress_update("Probing direct M3U source")
-            _probe_m3u_header(clean_url)
-            _provider_progress_complete(0, "Saved for loading during Master Update.")
+            _probe_deferred_provider(source)
             return source, "", []
 
         text, parsed = load_provider_playlist(source)
-        source["channel_count"] = len(parsed)
-        if len(parsed) >= PROVIDER_CHANNEL_WARNING:
-            source["warning"] = f"Large channel set: {len(parsed):,} channels."
-        _provider_progress_complete(len(parsed), "Provider playlist loaded.")
+        count = len(parsed)
+        source["channel_count"] = count
+        is_xtream = source["kind"] == "xtream"
+        if count >= PROVIDER_CHANNEL_WARNING:
+            label = "live channel" if is_xtream else "channel"
+            source["warning"] = f"Large {label} set: {count:,} channels."
+        detail = "Provider playlist loaded."
+        if is_xtream:
+            detail = "Live-only channels loaded." if source.get("xtream_api") else "Capped M3U loaded."
+        _provider_progress_complete(count, detail)
         return source, text, parsed
     except Exception as exc:
         fail_provider_progress(str(exc))
@@ -1484,7 +1370,12 @@ def write_current_playlist() -> int:
 
 
 def channel_by_key_map() -> dict[str, dict]:
-    return {channel_key(channel): channel for channel in manual_channel_catalog() if channel_key(channel)}
+    by_key = {}
+    for channel in manual_channel_catalog():
+        key = channel_key(channel)
+        if key:
+            by_key[key] = channel
+    return by_key
 
 
 def active_primary_channels():
@@ -1591,7 +1482,8 @@ def saved_manual_guide_channels() -> list[dict]:
             def attr(value):
                 return str(value or "").replace('"', "'").replace("\n", " ").replace("\r", " ")
             item["raw"] = [
-                f'#EXTINF:-1 tvg-id="{attr(item.get("tvg_id"))}" group-title="{attr(item.get("group"))}",{attr(item.get("name"))}',
+                f'#EXTINF:-1 tvg-id="{attr(item.get("tvg_id"))}" '
+                f'group-title="{attr(item.get("group"))}",{attr(item.get("name"))}',
                 str(item.get("url") or ""),
             ]
         result.append(item)
@@ -1673,7 +1565,9 @@ def curated_channels_for_guide() -> list[dict]:
             "subtitle": "",
             "generated": False,
             "available": available,
-            "availability_reason": "No working stream found in the primary or fallback providers." if available is False else "",
+            "availability_reason": (
+                "No working stream found in the primary or fallback providers." if available is False else ""
+            ),
             "play_url": f"/guide/play/manual/{token}",
         })
 
@@ -2368,7 +2262,12 @@ def _public_epg_relevant_matchers() -> tuple[set[str], set[str]]:
         is_sports_candidate = bool(
             sports._team_feed_identity(channel)
             or sports._detect_sport(text)
-            or re.search(r"\b(?:espn|fox sports|fs1|fs2|tnt sports|cbs sports|nbc sports|mlb network|nfl network|nba tv|nhl network)\b", text, re.I)
+            or re.search(
+                r"\b(?:espn|fox sports|fs1|fs2|tnt sports|cbs sports|nbc sports|"
+                r"mlb network|nfl network|nba tv|nhl network)\b",
+                text,
+                re.I,
+            )
         )
         if not (is_manual or is_sports_candidate):
             continue
@@ -2423,70 +2322,15 @@ def _filter_public_epg_cache(country_code: str, *, cancel_check=None) -> tuple[b
 
     temp = destination.with_name(destination.name + ".tmp")
     temp.unlink(missing_ok=True)
-    effective_ids = set(wanted_ids)
-    id_re = re.compile(r'\b(?:id|channel)="([^"]+)"')
-    kept_channels = 0
-    kept_programmes = 0
-    scanned_lines = 0
-
-    def block_id(block: str) -> str:
-        match = id_re.search(block)
-        return match.group(1) if match else ""
-
     try:
-        with gzip.open(source, "rt", encoding="utf-8", errors="replace") as input_handle, gzip.open(
-            temp, "wt", encoding="utf-8", compresslevel=1
-        ) as output_handle:
-            output_handle.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-            output_handle.write('<tv source-info-name="IPTV-EPG.org filtered" source-info-url="https://iptv-epg.org">\n')
-            block_lines: list[str] = []
-            block_kind = ""
-            for line in input_handle:
-                scanned_lines += 1
-                if scanned_lines % 50000 == 0 and cancel_check and cancel_check():
-                    raise sports.ScanCancelled()
-                stripped = line.lstrip()
-                if not block_kind:
-                    if stripped.startswith("<channel "):
-                        block_kind = "channel"
-                        block_lines = [line]
-                    elif stripped.startswith("<programme "):
-                        block_kind = "programme"
-                        block_lines = [line]
-                    else:
-                        continue
-                else:
-                    block_lines.append(line)
-
-                closing = f"</{block_kind}>"
-                if closing not in line:
-                    continue
-
-                block = "".join(block_lines)
-                cid = block_id(block)
-                keep = cid in effective_ids
-                if block_kind == "channel" and not keep and wanted_names:
-                    try:
-                        element = sports.ElementTree.fromstring(block)
-                        display_names = [
-                            child.text.strip()
-                            for child in element
-                            if child.tag.rsplit("}", 1)[-1] == "display-name" and child.text
-                        ]
-                        keep = any(sports._normalize(name) in wanted_names for name in display_names)
-                    except Exception:
-                        keep = False
-                    if keep and cid:
-                        effective_ids.add(cid)
-                if keep:
-                    output_handle.write(block)
-                    if block_kind == "channel":
-                        kept_channels += 1
-                    else:
-                        kept_programmes += 1
-                block_kind = ""
-                block_lines = []
-            output_handle.write("</tv>\n")
+        kept_channels, kept_programmes = filter_public_epg_file(
+            source,
+            temp,
+            wanted_ids=wanted_ids,
+            wanted_names=wanted_names,
+            normalize=sports._normalize,
+            cancel_check=cancel_check,
+        )
         if not _gzip_xmltv_looks_valid(temp):
             raise ValueError("Filtered public EPG was not valid gzip XMLTV.")
         temp.replace(destination)
@@ -2661,8 +2505,13 @@ def active_public_epg_paths() -> list[Path]:
 
 
 def configured_epg_fallback_paths(base_path: Path | None = None) -> list[Path]:
+    return _additional_epg_paths([base_path] if base_path else [])
+
+
+def _additional_epg_paths(provider_paths: Iterable[Path]) -> list[Path]:
+    """Use configured sources before public guides, ignoring paths already in use."""
+    seen = {str(path.resolve()) for path in provider_paths if path.exists()}
     output: list[Path] = []
-    seen = {str(base_path.resolve())} if base_path and base_path.exists() else set()
     for source in epg_sources:
         candidate = epg_cache_path(str(source.get("id", "")))
         if not _valid_xmltv_file(candidate):
@@ -2740,20 +2589,26 @@ def guide_export_needs_rebuild(path: Path, *, combined: bool = False) -> bool:
     return bool(newest_input and path.stat().st_mtime + 0.001 < newest_input)
 
 
+def _rebuild_epg_exports() -> None:
+    """Use the same base guide to select fallback files and build both exports."""
+    base_path = active_base_epg_path()
+    sports.rebuild_epg_exports(
+        DB_PATH,
+        base_epg_path=base_path,
+        base_channel_ids=selected_xmltv_ids(),
+        fallback_epg_paths=configured_epg_fallback_paths(base_path),
+        sports_epg_path=SPORTS_EPG_PATH,
+        combined_epg_path=COMBINED_EPG_PATH,
+    )
+
+
 def ensure_epg_exports_current(*, force: bool = False) -> None:
     if not force and not (
         guide_export_needs_rebuild(SPORTS_EPG_PATH)
         or guide_export_needs_rebuild(COMBINED_EPG_PATH, combined=True)
     ):
         return
-    sports.rebuild_epg_exports(
-        DB_PATH,
-        base_epg_path=active_base_epg_path(),
-        base_channel_ids=selected_xmltv_ids(),
-        fallback_epg_paths=configured_epg_fallback_paths(active_base_epg_path()),
-        sports_epg_path=SPORTS_EPG_PATH,
-        combined_epg_path=COMBINED_EPG_PATH,
-    )
+    _rebuild_epg_exports()
 
 
 def refresh_master_from_url(cancel_check=None) -> tuple[bool, str]:
@@ -2789,6 +2644,9 @@ def request_sports_scan_cancel() -> tuple[bool, str]:
     return True, "Cancellation requested. The scan will stop at the next safe checkpoint."
 
 
+# Leave the Plex TV and movie channel blocks below the generated sports lineup.
+FIRST_SPORTS_CHANNEL = 3000
+
 SPORTS_AUTOMATION_CYCLE_ORDER = [
     "schedule_api",
     "provider_refresh",
@@ -2810,7 +2668,200 @@ def validate_sports_cycle_trace(actual: list[str]) -> dict:
     }
 
 
-def run_sports_scan(*, trigger: str = "manual", refresh_source: bool = True, force_api_refresh: bool = False) -> dict:
+def _configured_guide_warnings(result: dict) -> list[str]:
+    return [
+        f"{item.get('name', 'EPG source')}: {item.get('message', 'refresh failed')}"
+        for item in result.get("results", [])
+        if not item.get("ok")
+    ]
+
+
+def _public_guide_warnings(result: dict) -> list[str]:
+    return [
+        f"Public EPG {item.get('code', '')}: {item.get('message', 'refresh failed')}"
+        for item in result.get("results", [])
+        if not item.get("ok")
+    ]
+
+
+def _refresh_sports_providers(refresh_source: bool, cancel_check) -> list[str]:
+    if not provider_sources:
+        return []
+
+    primary_ok = True
+    if refresh_source and primary_provider_source():
+        sports.update_scan_stage(DB_PATH, "2/6 Refreshing provider channels")
+        primary_ok, _ = refresh_master_from_url(cancel_check)
+
+    # Fallback caches have their own refresh, even when the primary failed
+    # or the scheduler already refreshed it at the playlist boundary.
+    warnings = []
+    fallbacks = [source for source in provider_sources if source.get("role") == "fallback"]
+    for source in fallbacks:
+        sports.update_scan_stage(DB_PATH, f"Refreshing fallback: {source.get('name', 'Provider')}")
+        ok, message, _ = refresh_provider_source(source, cancel_check=cancel_check)
+        if not ok:
+            warnings.append(f"{source.get('name', 'Fallback provider')}: {message}")
+    if not primary_ok:
+        warnings.append("Primary provider refresh failed; scanning available and cached catalogs.")
+    return warnings
+
+
+def _refresh_sports_guides(cancel_check) -> list[str]:
+    """Keep cached XMLTV available when provider enrichment fails."""
+    warnings = []
+    if provider_sources:
+        sports.update_scan_stage(DB_PATH, "3/6 Refreshing provider guide data")
+        for source in provider_sources:
+            if not provider_xmltv_url(source):
+                continue
+            ok, epg_message = refresh_provider_epg(source, cancel_check=cancel_check)
+            if not ok and source.get("role") == "fallback":
+                warnings.append(
+                    f"{source.get('name', 'Fallback provider')} guide: {epg_message}"
+                )
+    elif last_source_url:
+        sports.update_scan_stage(DB_PATH, "3/6 Refreshing guide data")
+        sports.refresh_epg_cache(last_source_url, EPG_CACHE_PATH, cancel_check=cancel_check)
+
+    if epg_sources:
+        sports.update_scan_stage(DB_PATH, "Refreshing configured guide sources")
+        warnings.extend(_configured_guide_warnings(refresh_all_epg_sources()))
+
+    if public_epg_enabled_codes:
+        sports.update_scan_stage(DB_PATH, "Refreshing selected public EPG countries")
+        result = refresh_public_epg_sources(cancel_check=cancel_check)
+        warnings.extend(_public_guide_warnings(result))
+    return warnings
+
+
+def _sports_scan_inputs() -> tuple[list[dict], list[tuple[Path, list[dict]]]]:
+    """Pair provider guides with their own catalogs and shared guides with all channels."""
+    provider_sets = sports_provider_channel_sets()
+    sports_channels = [channel for _source, source_channels in provider_sets for channel in source_channels]
+    if not sports_channels:
+        raise SportsScanError("No usable provider catalogs. Existing sports channels were kept.")
+    provider_epg_sources: list[tuple[Path, list[dict]]] = []
+    for source, source_channels in provider_sets:
+        candidate = provider_epg_cache_path(str(source.get("id", "")))
+        if source.get("role") == "primary" and not _valid_xmltv_file(candidate):
+            candidate = active_base_epg_path() or candidate
+        if _valid_xmltv_file(candidate):
+            provider_epg_sources.append((candidate, source_channels))
+
+    shared_paths = _additional_epg_paths(path for path, _ in provider_epg_sources)
+    provider_epg_sources.extend((path, sports_channels) for path in shared_paths)
+    return sports_channels, provider_epg_sources
+
+
+def _match_sports_channels(
+    *, trigger: str, started_at: str, preserve_existing: bool, cancel_check
+) -> dict:
+    sports_channels, provider_epg_sources = _sports_scan_inputs()
+    sports.update_scan_stage(DB_PATH, "4/6 Preparing sports match indexes")
+    sports.discover_catalog_from_channels(DB_PATH, sports_channels)
+    if scan_cancel_event.is_set():
+        raise sports.ScanCancelled()
+    sports.update_scan_stage(DB_PATH, "4/6 Matching events and building channels")
+    base_path = active_base_epg_path()
+    return sports.scan_channels(
+        DB_PATH,
+        sports_channels,
+        base_path,
+        provider_epg_sources=provider_epg_sources,
+        sports_epg_path=SPORTS_EPG_PATH,
+        combined_epg_path=COMBINED_EPG_PATH,
+        trigger=trigger,
+        started_at=started_at,
+        base_channel_ids=selected_xmltv_ids(),
+        fallback_epg_paths=configured_epg_fallback_paths(base_path),
+        manual_channel_count=len(selected_channels_from_selected_ids_in_order()),
+        reserved_channel_number=FIRST_SPORTS_CHANNEL - 1,
+        preserve_existing=preserve_existing,
+        cancel_check=cancel_check,
+    )
+
+
+def _sports_cycle_check(trace: list[str], schedule: dict, guide: dict) -> dict:
+    order = validate_sports_cycle_trace(trace)
+    steps = [
+        {
+            "name": "schedule_api",
+            "ok": True,
+            "mode": "api" if schedule.get("used") else "legacy",
+            "warning": schedule.get("warning", ""),
+        }
+    ]
+    for name in order["expected_order"][1:]:
+        ok = name in trace
+        if name == "m3u_publish":
+            ok = ok and bool(guide.get("ok"))
+        steps.append({"name": name, "ok": ok})
+    return {
+        "ok": order["ok"] and all(step["ok"] for step in steps),
+        "order_ok": order["ok"],
+        "expected_order": order["expected_order"],
+        "actual_order": trace,
+        "steps": steps,
+    }
+
+
+def _run_sports_cycle(
+    *, trigger: str, started_at: str, refresh_source: bool, force_api_refresh: bool
+) -> dict:
+    """Refresh inputs, match sports, then publish and validate in dependency order."""
+    cancel_check = scan_cancel_event.is_set if trigger == "manual" else None
+    if scan_cancel_event.is_set():
+        raise sports.ScanCancelled()
+
+    sports.update_scan_stage(DB_PATH, "1/6 Checking schedule API cache")
+    options = {"force": True} if force_api_refresh else {}
+    schedule_api_result = sports.refresh_schedule_api_if_due(DB_PATH, cancel_check=cancel_check, **options)
+    cycle_trace = ["schedule_api"]
+
+    provider_warnings = _refresh_sports_providers(refresh_source, cancel_check)
+    cycle_trace.append("provider_refresh")
+    provider_warnings.extend(_refresh_sports_guides(cancel_check))
+    if scan_cancel_event.is_set():
+        raise sports.ScanCancelled()
+    cycle_trace.append("epg_refresh")
+
+    result = _match_sports_channels(
+        trigger=trigger,
+        started_at=started_at,
+        preserve_existing=bool(provider_warnings),
+        cancel_check=cancel_check,
+    )
+    cycle_trace.extend(result.get("pipeline_trace") or [])
+    result["provider_warnings"] = provider_warnings
+    result["schedule_api"] = schedule_api_result
+    if provider_warnings:
+        count = len(provider_warnings)
+        result["message"] += f" {count} provider warning{'s' if count != 1 else ''}."
+
+    sports.update_scan_stage(DB_PATH, "5/6 Publishing M3U and XMLTV")
+    write_current_playlist()
+    cycle_trace.append("m3u_publish")
+    guide_check = sports.validate_guide_exports(
+        DB_PATH,
+        playlist_path=PLAYLIST_PATH,
+        sports_epg_path=SPORTS_EPG_PATH,
+        combined_epg_path=COMBINED_EPG_PATH,
+    )
+    result["guide_check"] = guide_check
+    sports.update_scan_stage(DB_PATH, "6/6 Validating automation cycle")
+    result["cycle_check"] = _sports_cycle_check(cycle_trace, schedule_api_result, guide_check)
+    if schedule_api_result.get("warning"):
+        result["message"] += " Schedule API refresh failed; cached schedule or legacy matching was used."
+    if not guide_check["ok"]:
+        print(f"Generated sports guide validation failed: {guide_check}")
+    return result
+
+
+def run_sports_scan(
+    *, trigger: str = "manual", refresh_source: bool = True, force_api_refresh: bool = False
+) -> dict:
+    """Own the scan lock and persistent lifecycle for one sports update."""
     settings = sports.get_settings(DB_PATH)
     if not settings.get("enabled"):
         raise SportsScanError("Turn on Sports Automation before updating sports channels.")
@@ -2820,11 +2871,7 @@ def run_sports_scan(*, trigger: str = "manual", refresh_source: bool = True, for
         raise SportsScanError("A sports update is already running.")
     scan_cancel_event.clear()
     scan_started_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    failure_recorded = False
     scan_state_started = False
-    provider_warnings: list[str] = []
-    cycle_trace: list[str] = []
-    cancel_check = scan_cancel_event.is_set if trigger == "manual" else None
     try:
         sports.begin_scan_state(
             DB_PATH,
@@ -2833,176 +2880,12 @@ def run_sports_scan(*, trigger: str = "manual", refresh_source: bool = True, for
             stage="Starting sports update",
         )
         scan_state_started = True
-        if scan_cancel_event.is_set():
-            raise sports.ScanCancelled()
-
-        # One Sports Automation cycle owns the complete dependency chain. The
-        # optional canonical schedule refresh runs first; when disabled or not
-        # configured this stage is a no-op and the legacy provider-derived
-        # discovery path remains in use.
-        sports.update_scan_stage(DB_PATH, "1/6 Checking schedule API cache")
-        schedule_api_result = sports.refresh_schedule_api_if_due(
-            DB_PATH,
-            cancel_check=cancel_check,
-            **({'force': True} if force_api_refresh else {}),
-        )
-        cycle_trace.append("schedule_api")
-
-        if provider_sources:
-            primary_failed = False
-            if refresh_source and primary_provider_source():
-                sports.update_scan_stage(DB_PATH, "2/6 Refreshing provider channels")
-                refreshed, message = refresh_master_from_url(cancel_check)
-                if not refreshed:
-                    primary_failed = True
-
-            # Even when the scheduler already refreshed the primary at the
-            # master-playlist boundary, fallback caches still need their own
-            # refresh before this sports scan.
-            for source in [item for item in provider_sources if item.get("role") == "fallback"]:
-                sports.update_scan_stage(DB_PATH, f"Refreshing fallback: {source.get('name', 'Provider')}")
-                ok, fallback_message, _parsed = refresh_provider_source(source, cancel_check=cancel_check)
-                if not ok:
-                    provider_warnings.append(
-                        f"{source.get('name', 'Fallback provider')}: {fallback_message}"
-                    )
-
-            if primary_failed:
-                provider_warnings.append("Primary provider refresh failed; scanning available and cached catalogs.")
-
-        cycle_trace.append("provider_refresh")
-
-        # EPG is enrichment. A failed XMLTV refresh falls back to the cached EPG
-        # and then to M3U-only matching; it does not delete yesterday's channels.
-        if provider_sources:
-            sports.update_scan_stage(DB_PATH, "3/6 Refreshing provider guide data")
-            for source in provider_sources:
-                if not provider_xmltv_url(source):
-                    continue
-                ok, epg_message = refresh_provider_epg(source, cancel_check=cancel_check)
-                if not ok and source.get("role") == "fallback":
-                    provider_warnings.append(
-                        f"{source.get('name', 'Fallback provider')} guide: {epg_message}"
-                    )
-        elif last_source_url:
-            sports.update_scan_stage(DB_PATH, "3/6 Refreshing guide data")
-            sports.refresh_epg_cache(last_source_url, EPG_CACHE_PATH, cancel_check=cancel_check)
-
-        # When Sports Automation owns the cycle, user-configured guide sources
-        # refresh in the same dependency chain instead of on a separate clock.
-        if epg_sources:
-            sports.update_scan_stage(DB_PATH, "Refreshing configured guide sources")
-            epg_result = refresh_all_epg_sources()
-            failed_epg = [item for item in epg_result.get("results", []) if not item.get("ok")]
-            for item in failed_epg:
-                provider_warnings.append(f"{item.get('name', 'EPG source')}: {item.get('message', 'refresh failed')}")
-
-        if public_epg_enabled_codes:
-            sports.update_scan_stage(DB_PATH, "Refreshing selected public EPG countries")
-            public_result = refresh_public_epg_sources(cancel_check=cancel_check)
-            for item in public_result.get("results", []):
-                if not item.get("ok"):
-                    provider_warnings.append(
-                        f"Public EPG {item.get('code', '')}: {item.get('message', 'refresh failed')}"
-                    )
-        if scan_cancel_event.is_set():
-            raise sports.ScanCancelled()
-        cycle_trace.append("epg_refresh")
-
-        provider_sets = sports_provider_channel_sets()
-        sports_channels = [channel for _source, source_channels in provider_sets for channel in source_channels]
-        if not sports_channels:
-            raise SportsScanError("No usable provider catalogs. Existing sports channels were kept.")
-        provider_epg_sources: list[tuple[Path, list[dict]]] = []
-        for source, source_channels in provider_sets:
-            candidate = provider_epg_cache_path(str(source.get("id", "")))
-            if source.get("role") == "primary" and not _valid_xmltv_file(candidate):
-                candidate = active_base_epg_path() or candidate
-            if _valid_xmltv_file(candidate):
-                provider_epg_sources.append((candidate, source_channels))
-
-        # Public country guides are system-wide Combined-XMLTV fallbacks and
-        # also last-resort sports corroboration. Match their XMLTV IDs/names
-        # against the primary IPTV catalog, but never let them replace provider
-        # guide metadata when both exist.
-        primary_channels = sports_channels
-        existing_paths = {str(path.resolve()) for path, _channels in provider_epg_sources if path.exists()}
-        for configured in epg_sources:
-            configured_path = epg_cache_path(str(configured.get("id", "")))
-            if _valid_xmltv_file(configured_path) and str(configured_path.resolve()) not in existing_paths:
-                provider_epg_sources.append((configured_path, primary_channels))
-                existing_paths.add(str(configured_path.resolve()))
-        for public_path in active_public_epg_paths():
-            if str(public_path.resolve()) not in existing_paths:
-                provider_epg_sources.append((public_path, primary_channels))
-                existing_paths.add(str(public_path.resolve()))
-
-        sports.update_scan_stage(DB_PATH, "4/6 Preparing sports match indexes")
-        sports.discover_catalog_from_channels(DB_PATH, sports_channels)
-        if scan_cancel_event.is_set():
-            raise sports.ScanCancelled()
-        sports.update_scan_stage(DB_PATH, "4/6 Matching events and building channels")
-        result = sports.scan_channels(
-            DB_PATH,
-            sports_channels,
-            active_base_epg_path(),
-            provider_epg_sources=provider_epg_sources,
-            sports_epg_path=SPORTS_EPG_PATH,
-            combined_epg_path=COMBINED_EPG_PATH,
+        return _run_sports_cycle(
             trigger=trigger,
             started_at=scan_started_at,
-            base_channel_ids=selected_xmltv_ids(),
-            fallback_epg_paths=configured_epg_fallback_paths(active_base_epg_path()),
-            manual_channel_count=len(selected_channels_from_selected_ids_in_order()),
-            reserved_channel_number=2999,
-            preserve_existing=bool(provider_warnings),
-            cancel_check=cancel_check,
+            refresh_source=refresh_source,
+            force_api_refresh=force_api_refresh,
         )
-        cycle_trace.extend(result.get("pipeline_trace") or [])
-        result["provider_warnings"] = provider_warnings
-        result["schedule_api"] = schedule_api_result
-        if provider_warnings:
-            result["message"] += f" {len(provider_warnings)} provider warning{'s' if len(provider_warnings) != 1 else ''}."
-        sports.update_scan_stage(DB_PATH, "5/6 Publishing M3U and XMLTV")
-        write_current_playlist()
-        cycle_trace.append("m3u_publish")
-        guide_check = sports.validate_guide_exports(
-            DB_PATH,
-            playlist_path=PLAYLIST_PATH,
-            sports_epg_path=SPORTS_EPG_PATH,
-            combined_epg_path=COMBINED_EPG_PATH,
-        )
-        result["guide_check"] = guide_check
-        sports.update_scan_stage(DB_PATH, "6/6 Validating automation cycle")
-        order_check = validate_sports_cycle_trace(cycle_trace)
-        expected_cycle = order_check["expected_order"]
-        order_ok = order_check["ok"]
-        cycle_steps = [
-            {
-                "name": "schedule_api",
-                "ok": True,
-                "mode": "api" if schedule_api_result.get("used") else "legacy",
-                "warning": schedule_api_result.get("warning", ""),
-            },
-            {"name": "provider_refresh", "ok": "provider_refresh" in cycle_trace},
-            {"name": "epg_refresh", "ok": "epg_refresh" in cycle_trace},
-            {"name": "sports_scan_match", "ok": "sports_scan_match" in cycle_trace},
-            {"name": "channel_build", "ok": "channel_build" in cycle_trace},
-            {"name": "epg_publish", "ok": "epg_publish" in cycle_trace},
-            {"name": "m3u_publish", "ok": bool(guide_check.get("ok")) and "m3u_publish" in cycle_trace},
-        ]
-        result["cycle_check"] = {
-            "ok": order_ok and all(step["ok"] for step in cycle_steps),
-            "order_ok": order_ok,
-            "expected_order": expected_cycle,
-            "actual_order": cycle_trace,
-            "steps": cycle_steps,
-        }
-        if schedule_api_result.get("warning"):
-            result["message"] += " Schedule API refresh failed; cached schedule or legacy matching was used."
-        if not guide_check["ok"]:
-            print(f"Generated sports guide validation failed: {guide_check}")
-        return result
     except sports.ScanCancelled as exc:
         sports.record_scan_cancelled(
             DB_PATH,
@@ -3013,36 +2896,19 @@ def run_sports_scan(*, trigger: str = "manual", refresh_source: bool = True, for
     except SportsScanError:
         raise
     except Exception as exc:
-        # Keep credentials and Python internals out of the browser. In debug mode,
-        # print the complete traceback to Docker logs so parser failures are
-        # actionable. Production logs keep the message compact.
-        debug_enabled = str(os.environ.get("FLASK_DEBUG", "")).lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        } or str(os.environ.get("M3U_DEBUG", "")).lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        if debug_enabled:
+        # Keep credentials and tracebacks out of browser-facing errors.
+        debug = any(
+            os.environ.get(key, "").lower() in {"1", "true", "yes", "on"}
+            for key in ("FLASK_DEBUG", "M3U_DEBUG")
+        )
+        if debug:
             print("Unexpected sports update traceback:")
             traceback.print_exc()
         else:
             print(f"Sports update failed ({type(exc).__name__}).")
-        if not failure_recorded:
-            sports.record_scan_failure(
-                DB_PATH,
-                "Sports update failed. Existing sports channels were kept.",
-                trigger,
-                started_at=scan_started_at,
-            )
-            failure_recorded = True
-        raise SportsScanError(
-            "Sports update failed. Existing sports channels were kept."
-        ) from exc
+        message = "Sports update failed. Existing sports channels were kept."
+        sports.record_scan_failure(DB_PATH, message, trigger, started_at=scan_started_at)
+        raise SportsScanError(message) from exc
     finally:
         try:
             if scan_state_started:
@@ -3058,8 +2924,10 @@ def sports_numbering_adjustment() -> dict:
     settings = sports.get_settings(DB_PATH)
     configured_start = int(settings.get("start_channel", 1000))
     manual_count = len(selected_channels_from_selected_ids_in_order())
-    reserved_channel_number=2999
-    effective_start = sports.effective_start_channel(configured_start,max(manual_count,reserved_channel_number))
+    reserved_channel_number = FIRST_SPORTS_CHANNEL - 1
+    effective_start = sports.effective_start_channel(
+        configured_start, max(manual_count, reserved_channel_number)
+    )
     return {
         "configured_start_channel": configured_start,
         "effective_start_channel": effective_start,
@@ -3081,11 +2949,14 @@ def enrich_sports_status(payload: dict) -> dict:
     settings = dict(payload.get("settings") or sports.get_settings(DB_PATH))
     settings["start_channel"] = adjustment["effective_start_channel"]
     payload["numbering"] = sports.numbering_plan(settings)
-    payload["numbering"]["configured_start_channel"] = adjustment["configured_start_channel"]
-    payload["numbering"]["effective_start_channel"] = adjustment["effective_start_channel"]
-    payload["numbering"]["manual_channel_count"] = adjustment["manual_channel_count"]
-    payload["numbering"]["reserved_channel_number"] = adjustment["reserved_channel_number"]
-    payload["numbering"]["auto_shifted"] = adjustment["auto_shifted"]
+    for field in (
+        "configured_start_channel",
+        "effective_start_channel",
+        "manual_channel_count",
+        "reserved_channel_number",
+        "auto_shifted",
+    ):
+        payload["numbering"][field] = adjustment[field]
     return payload
 
 
@@ -3126,6 +2997,57 @@ def _run_dvr_maintenance() -> dict:
         }
 
 
+def _update_without_sports() -> dict:
+    """Refresh playlists and guides while keeping sports-specific stages idle."""
+    warnings: list[str] = []
+    trace = ["schedule_api"]  # Disabled sports/API is an intentional no-op stage.
+    if source_mode == "url" and primary_provider_source():
+        primary_ok, _ = refresh_master_from_url()
+        fallbacks = [source for source in provider_sources if source.get("role") == "fallback"]
+        for source in fallbacks:
+            fallback_ok, fallback_message, _ = refresh_provider_source(source)
+            if not fallback_ok:
+                warnings.append(f"{source.get('name', 'Fallback provider')}: {fallback_message}")
+        if not primary_ok:
+            raise SportsScanError("Could not refresh the primary provider playlist. Existing outputs were kept.")
+    trace.append("provider_refresh")
+
+    if provider_sources:
+        for source in provider_sources:
+            if source.get("role") != "primary" or not provider_xmltv_url(source):
+                continue
+            ok, message = refresh_provider_epg(source)
+            if not ok:
+                warnings.append(f"{source.get('name', 'Primary provider')} guide: {message}")
+    elif last_source_url:
+        try:
+            sports.refresh_epg_cache(last_source_url, EPG_CACHE_PATH)
+        except Exception as exc:
+            warnings.append(f"Provider guide: {redact_url_credentials(str(exc))}")
+
+    if epg_sources:
+        warnings.extend(_configured_guide_warnings(refresh_all_epg_sources()))
+    warnings.extend(_public_guide_warnings(refresh_public_epg_sources()))
+    trace.append("epg_refresh")
+
+    _rebuild_epg_exports()
+    trace.extend(["sports_scan_match", "channel_build", "epg_publish"])
+    write_current_playlist()
+    trace.append("m3u_publish")
+    check = validate_sports_cycle_trace(trace)
+    return {
+        "ok": True,
+        "message": "Master update completed; Sports Automation is disabled.",
+        "provider_warnings": warnings,
+        "cycle_check": {
+            "ok": check["ok"],
+            "order_ok": check["ok"],
+            "expected_order": check["expected_order"],
+            "actual_order": trace,
+        },
+    }
+
+
 def run_master_update(*, trigger: str = "manual") -> dict:
     """Run the one dependency-ordered application update cycle.
 
@@ -3152,66 +3074,7 @@ def run_master_update(*, trigger: str = "manual") -> dict:
         if sports_settings.get("enabled"):
             result = run_sports_scan(trigger=trigger, refresh_source=True)
         else:
-            warnings: list[str] = []
-            trace = ["schedule_api"]  # Disabled sports/API is an intentional no-op stage.
-            if source_mode == "url" and primary_provider_source():
-                ok, message = refresh_master_from_url()
-                for source in [item for item in provider_sources if item.get("role") == "fallback"]:
-                    fallback_ok, fallback_message, _parsed = refresh_provider_source(source)
-                    if not fallback_ok:
-                        warnings.append(f"{source.get('name', 'Fallback provider')}: {fallback_message}")
-                if not ok:
-                    raise SportsScanError("Could not refresh the primary provider playlist. Existing outputs were kept.")
-            trace.append("provider_refresh")
-
-            if provider_sources:
-                for source in provider_sources:
-                    if source.get("role") != "primary" or not provider_xmltv_url(source):
-                        continue
-                    ok, message = refresh_provider_epg(source)
-                    if not ok:
-                        warnings.append(f"{source.get('name', 'Primary provider')} guide: {message}")
-            elif last_source_url:
-                try:
-                    sports.refresh_epg_cache(last_source_url, EPG_CACHE_PATH)
-                except Exception as exc:
-                    warnings.append(f"Provider guide: {redact_url_credentials(str(exc))}")
-
-            if epg_sources:
-                epg_result = refresh_all_epg_sources()
-                for item in epg_result.get("results", []):
-                    if not item.get("ok"):
-                        warnings.append(f"{item.get('name', 'EPG source')}: {item.get('message', 'refresh failed')}")
-            public_result = refresh_public_epg_sources()
-            for item in public_result.get("results", []):
-                if not item.get("ok"):
-                    warnings.append(f"Public EPG {item.get('code', '')}: {item.get('message', 'refresh failed')}")
-            trace.append("epg_refresh")
-
-            base_path = active_base_epg_path()
-            sports.rebuild_epg_exports(
-                DB_PATH,
-                base_epg_path=base_path,
-                base_channel_ids=selected_xmltv_ids(),
-                fallback_epg_paths=configured_epg_fallback_paths(base_path),
-                sports_epg_path=SPORTS_EPG_PATH,
-                combined_epg_path=COMBINED_EPG_PATH,
-            )
-            trace.extend(["sports_scan_match", "channel_build", "epg_publish"])
-            write_current_playlist()
-            trace.append("m3u_publish")
-            order_check = validate_sports_cycle_trace(trace)
-            result = {
-                "ok": True,
-                "message": "Master update completed; Sports Automation is disabled.",
-                "provider_warnings": warnings,
-                "cycle_check": {
-                    "ok": bool(order_check.get("ok")),
-                    "order_ok": bool(order_check.get("ok")),
-                    "expected_order": order_check.get("expected_order"),
-                    "actual_order": trace,
-                },
-            }
+            result = _update_without_sports()
 
         result["dvr_maintenance"] = _run_dvr_maintenance()
         dvr_maintenance_ran = True
@@ -3261,15 +3124,7 @@ def scheduler_loop() -> None:
             now = datetime.now().astimezone()
 
             if sports.purge_expired_disabled_cache(DB_PATH, now):
-                base_path = active_base_epg_path()
-                sports.rebuild_epg_exports(
-                    DB_PATH,
-                    base_epg_path=base_path,
-                    base_channel_ids=selected_xmltv_ids(),
-                    fallback_epg_paths=configured_epg_fallback_paths(base_path),
-                    sports_epg_path=SPORTS_EPG_PATH,
-                    combined_epg_path=COMBINED_EPG_PATH,
-                )
+                _rebuild_epg_exports()
                 write_current_playlist()
 
             # Full provider/API refresh remains on the master schedule. This is
@@ -3278,15 +3133,7 @@ def scheduler_loop() -> None:
             if not sports.scan_state(DB_PATH, now).get("running"):
                 stale_removed = sports.purge_stale_generated(DB_PATH, now)
                 if stale_removed:
-                    base_path = active_base_epg_path()
-                    sports.rebuild_epg_exports(
-                        DB_PATH,
-                        base_epg_path=base_path,
-                        base_channel_ids=selected_xmltv_ids(),
-                        fallback_epg_paths=configured_epg_fallback_paths(base_path),
-                        sports_epg_path=SPORTS_EPG_PATH,
-                        combined_epg_path=COMBINED_EPG_PATH,
-                    )
+                    _rebuild_epg_exports()
                     write_current_playlist()
 
             if _master_update_due(now):
@@ -3439,7 +3286,7 @@ def load_cached_master_playlist_on_startup() -> None:
         print(f"Recovered {recovered_dvr} interrupted DVR recording(s).")
     if sports.recover_interrupted_scan(DB_PATH):
         print("Recovered an interrupted sports scan state from the previous app process.")
-    shifted_sports=sports.move_generated_above(DB_PATH,3000)
+    shifted_sports = sports.move_generated_above(DB_PATH, FIRST_SPORTS_CHANNEL)
     if shifted_sports:
         print(f"Moved {shifted_sports} generated sports channel(s) above the Plex TV and movie channel blocks.")
     # Do the same cheap lifecycle cleanup used by the scheduler before serving
@@ -3449,14 +3296,7 @@ def load_cached_master_playlist_on_startup() -> None:
     if not MASTER_CACHE_PATH.exists():
         write_current_playlist()
         try:
-            sports.rebuild_epg_exports(
-                DB_PATH,
-                base_epg_path=active_base_epg_path(),
-                base_channel_ids=selected_xmltv_ids(),
-                fallback_epg_paths=configured_epg_fallback_paths(active_base_epg_path()),
-                sports_epg_path=SPORTS_EPG_PATH,
-                combined_epg_path=COMBINED_EPG_PATH,
-            )
+            _rebuild_epg_exports()
         except Exception as exc:
             print(f"Startup sports guide rebuild failed: {exc}")
         return
@@ -3472,14 +3312,7 @@ def load_cached_master_playlist_on_startup() -> None:
         sports.discover_catalog_from_channels(DB_PATH, channels)
         apply_saved_selections_to_loaded_channels()
         write_current_playlist()
-        sports.rebuild_epg_exports(
-            DB_PATH,
-            base_epg_path=active_base_epg_path(),
-            base_channel_ids=selected_xmltv_ids(),
-            fallback_epg_paths=configured_epg_fallback_paths(active_base_epg_path()),
-            sports_epg_path=SPORTS_EPG_PATH,
-            combined_epg_path=COMBINED_EPG_PATH,
-        )
+        _rebuild_epg_exports()
     except Exception as exc:
         print(f"Startup cache load failed: {exc}")
 

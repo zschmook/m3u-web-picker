@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from datetime import datetime, time as dt_time
+from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -71,8 +71,6 @@ def _detect_league(primary_text: str, fallback_text: str = "") -> str:
             return "milb"
         if "mlb" in primary_matches and "milb" not in primary_matches:
             return "mlb"
-        if len(primary_matches) == 1:
-            return primary_matches[0]
         return primary_matches[0]
 
     fallback_matches = _league_matches(fallback_text)
@@ -169,9 +167,7 @@ def _extract_event_datetime(
 
 
 def _team_catalog(db_path: Path | str) -> list[dict]:
-    return [
-        item for item in _s.catalog_payload(db_path, scope_type="team")
-    ]
+    return list(_s.catalog_payload(db_path, scope_type="team"))
 
 
 def _build_team_lookup(db_path: Path | str) -> dict:
@@ -306,43 +302,103 @@ def _find_team_id(
     return team_id, name
 
 
+def _unique_matchup_league(
+    candidates: tuple[str, ...],
+    left: str,
+    right: str,
+    teams: list[dict],
+    team_lookup: dict | None,
+) -> str:
+    """Infer a league only when both participants resolve in exactly one league."""
+    resolved = []
+    for candidate in candidates:
+        away_id, _ = _find_team_id(left, candidate, teams, team_lookup)
+        home_id, _ = _find_team_id(right, candidate, teams, team_lookup)
+        if away_id and home_id:
+            resolved.append(candidate)
+    return resolved[0] if len(resolved) == 1 else ""
+
+
 def _infer_baseball_league(
     left: str,
     right: str,
     teams: list[dict],
     team_lookup: dict | None = None,
 ) -> str:
-    resolved = []
-    for candidate in ("mlb", "milb"):
-        away_id, _away_name = _find_team_id(
-            left,
-            candidate,
-            teams,
-            team_lookup,
-        )
-        home_id, _home_name = _find_team_id(
-            right,
-            candidate,
-            teams,
-            team_lookup,
-        )
-        if away_id and home_id:
-            resolved.append(candidate)
-    return resolved[0] if len(resolved) == 1 else ""
+    return _unique_matchup_league(("mlb", "milb"), left, right, teams, team_lookup)
 
 
-def _infer_minor_hockey_league(left: str, right: str, teams: list[dict], team_lookup: dict | None = None) -> str:
+def _infer_minor_hockey_league(
+    left: str,
+    right: str,
+    teams: list[dict],
+    team_lookup: dict | None = None,
+) -> str:
     # A dated FloSports feed may identify both clubs without naming their league.
-    # Require two known participants; youth teams and cross-league fixtures stay unclassified.
     if re.search(r"\b(?:u\d{2}|\d{2}u|prep|aaa|aa)\b", left + " " + right, re.I):
         return ""
-    resolved = []
-    for candidate in ("ahl", "echl", "sphl", "fphl"):
-        away_id, _ = _find_team_id(left, candidate, teams, team_lookup)
-        home_id, _ = _find_team_id(right, candidate, teams, team_lookup)
-        if away_id and home_id:
-            resolved.append(candidate)
-    return resolved[0] if len(resolved) == 1 else ""
+    return _unique_matchup_league(
+        ("ahl", "echl", "sphl", "fphl"), left, right, teams, team_lookup
+    )
+
+
+def _classify_event(
+    text: str,
+    extra_text: str,
+    channel_text: str,
+    full_text: str,
+) -> tuple[str, str, list[str]]:
+    """Prefer the title's league over programme details and shared channel labels."""
+    league_id = _detect_league(text)
+    if not league_id and extra_text:
+        league_id = _detect_league(extra_text)
+    if not league_id:
+        league_id = _detect_league("", channel_text)
+
+    sport_tags = _detect_sport_tags(full_text)
+    mapped_sport = _s.LEAGUE_SPORTS.get(league_id, "")
+    if mapped_sport and mapped_sport not in sport_tags:
+        sport_tags.insert(0, mapped_sport)
+    sport_id = (
+        mapped_sport
+        or next((tag for tag in sport_tags if tag != "olympics"), "")
+        or (sport_tags[0] if sport_tags else "")
+    )
+    return league_id, sport_id, sport_tags
+
+
+def _event_title_and_start(
+    text: str,
+    settings: dict,
+    now: datetime,
+    forced_start: datetime | None,
+) -> tuple[str, datetime | None, str]:
+    title = _strip_provider_prefix(text)
+    # XMLTV and historical timestamps take precedence over title tokens,
+    # including malformed times such as "30pm".
+    parsed_start = None
+    if forced_start is None:
+        title, parsed_start = _extract_event_datetime(title, settings, now)
+
+    start = forced_start or parsed_start
+    if not start:
+        timing_source = "untimed"
+    elif forced_start:
+        timing_source = "xmltv"
+    else:
+        timing_source = "embedded"
+    return re.sub(r"\s+", " ", title).strip(" |:-"), start, timing_source
+
+
+def _game_variant(title: str) -> str:
+    """Distinguish doubleheaders without treating 'game 1 of 3' as one."""
+    match = _s.EVENT_VARIANT_RE.search(title)
+    if not match or re.match(r"\s+of\s+\d+\b", title[match.end() :], re.I):
+        return ""
+    if match.group("number"):
+        return match.group("number")
+    word = str(match.group("word") or "").lower()
+    return {"first": "1", "second": "2"}.get(word, "")
 
 
 def _event_from_text(
@@ -357,54 +413,23 @@ def _event_from_text(
     extra_text: str = "",
     team_lookup: dict | None = None,
 ) -> dict | None:
-    full_text = f"{text} {extra_text} {_channel_text(channel)}".strip()
+    channel_text = _channel_text(channel)
+    full_text = f"{text} {extra_text} {channel_text}".strip()
     title_text = text.strip()
-    if (
-        _s.PLACEHOLDER_RE.search(title_text)
-        or _s.CLEAR_OFF_AIR_RE.search(title_text)
-        or _s.REPLAY_RE.search(full_text)
-        and not settings.get("include_replays")
-    ):
+    if _s.PLACEHOLDER_RE.search(title_text) or _s.CLEAR_OFF_AIR_RE.search(title_text):
+        return None
+    is_replay = bool(_s.REPLAY_RE.search(full_text))
+    if is_replay and not settings.get("include_replays"):
         return None
     if _s.PREGAME_RE.search(full_text) and not settings.get("include_pregame"):
         return None
 
-    league_id = _detect_league(text)
-    if not league_id and extra_text:
-        league_id = _detect_league(extra_text)
-    if not league_id:
-        league_id = _detect_league("", _channel_text(channel))
-    sport_tags = _detect_sport_tags(full_text)
-    mapped_sport = _s.LEAGUE_SPORTS.get(league_id, "")
-    if mapped_sport and mapped_sport not in sport_tags:
-        sport_tags.insert(0, mapped_sport)
-    sport_id = (
-        mapped_sport
-        or next((tag for tag in sport_tags if tag != "olympics"), "")
-        or (sport_tags[0] if sport_tags else "")
+    league_id, sport_id, sport_tags = _classify_event(
+        text, extra_text, channel_text, full_text
     )
-    stripped_text = _strip_provider_prefix(text)
-    if forced_start is not None:
-        # XMLTV rows and historical generated anchors already carry an
-        # authoritative timestamp. Do not reinterpret incidental title text as
-        # an embedded provider time; malformed tokens such as "30pm" in an old
-        # generated title must not be able to abort the next scan.
-        cleaned, parsed_start = stripped_text, None
-    else:
-        cleaned, parsed_start = _extract_event_datetime(
-            stripped_text,
-            settings,
-            now,
-        )
-    if forced_start:
-        timing_source = "xmltv"
-    elif parsed_start:
-        timing_source = "embedded"
-    else:
-        timing_source = "untimed"
-    time_is_explicit = timing_source != "untimed"
-    start = forced_start or parsed_start
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" |:-")
+    cleaned, start, timing_source = _event_title_and_start(
+        text, settings, now, forced_start
+    )
 
     matchup_text = re.sub(
         r"\s*\((?:home|away|[^()]*\b(?:broadcast|feed|vs\.?)\b[^()]*)\)\s*$",
@@ -475,36 +500,16 @@ def _event_from_text(
         if isinstance(start, datetime)
         else _s._sports_day(now, settings)
     )
-    identity = "-".join(
-        filter(
-            None,
-            [
-                league_id or sport_id or "sports",
-                away_id or _s._slug(away_name),
-                home_id or _s._slug(home_name),
-            ],
-        )
-    )
-    if not match:
-        identity = "-".join(
-            filter(
-                None,
-                [
-                    league_id or sport_id or "sports",
-                    _s._slug(display_name),
-                ],
-            )
-        )
-    variant_match = _s.EVENT_VARIANT_RE.search(cleaned)
-    if variant_match:
-        trailing = cleaned[variant_match.end() :]
-        if not re.match(r"\s+of\s+\d+\b", trailing, re.I):
-            variant = variant_match.group("number") or {
-                "first": "1",
-                "second": "2",
-            }.get(str(variant_match.group("word") or "").lower(), "")
-            if variant:
-                identity = f"{identity}:game-{variant}"
+    identity_parts = [league_id or sport_id or "sports"]
+    if match:
+        identity_parts.append(away_id or _s._slug(away_name))
+        identity_parts.append(home_id or _s._slug(home_name))
+    else:
+        identity_parts.append(_s._slug(display_name))
+    identity = "-".join(filter(None, identity_parts))
+    variant = _game_variant(cleaned)
+    if variant:
+        identity = f"{identity}:game-{variant}"
     event_base_key = f"{event_date.isoformat()}:{identity}"
 
     return {
@@ -522,13 +527,13 @@ def _event_from_text(
         "home_team_name": home_name,
         "start": start,
         "end": forced_end,
-        "time_is_explicit": time_is_explicit,
+        "time_is_explicit": timing_source != "untimed",
         "timing_source": timing_source,
         "source_kind": "epg" if forced_start else "m3u",
         "has_embedded_anchor": timing_source == "embedded",
         "source_channels": [channel],
         "source_text": full_text,
-        "is_replay": bool(_s.REPLAY_RE.search(full_text)),
+        "is_replay": is_replay,
     }
 
 
@@ -567,13 +572,13 @@ def _event_end(event: dict) -> datetime | None:
     return max(candidates) if candidates else None
 
 
-def _event_overlaps_window(
-    event: dict,
+def _overlaps_window(
+    start: datetime | None,
+    end: datetime | None,
     window_start: datetime,
     window_end: datetime,
+    grace: timedelta,
 ) -> bool:
-    start = event.get("start")
-    end = _event_end(event)
     if not isinstance(start, datetime) or not isinstance(end, datetime):
         return False
     try:
@@ -581,9 +586,20 @@ def _event_overlaps_window(
         local_end = end.astimezone(window_start.tzinfo)
     except Exception:
         return False
-    return (
-        local_start < window_end
-        and local_end + _s.EVENT_END_GRACE > window_start
+    return local_start < window_end and local_end + grace > window_start
+
+
+def _event_overlaps_window(
+    event: dict,
+    window_start: datetime,
+    window_end: datetime,
+) -> bool:
+    return _overlaps_window(
+        event.get("start"),
+        _event_end(event),
+        window_start,
+        window_end,
+        _s.EVENT_END_GRACE,
     )
 
 
@@ -592,18 +608,13 @@ def _event_overlaps_replay_context(
     window_start: datetime,
     window_end: datetime,
 ) -> bool:
-    start = event.get("start")
-    end = _primary_event_end(event)
-    if not isinstance(start, datetime) or not isinstance(end, datetime):
-        return False
-    try:
-        local_start = start.astimezone(window_start.tzinfo)
-        local_end = end.astimezone(window_start.tzinfo)
-    except Exception:
-        return False
-    return (
-        local_start < window_end
-        and local_end + _s.REPLAY_ATTACH_WINDOW > window_start
+    # A replay cannot extend the window used to attach later replays.
+    return _overlaps_window(
+        event.get("start"),
+        _primary_event_end(event),
+        window_start,
+        window_end,
+        _s.REPLAY_ATTACH_WINDOW,
     )
 
 

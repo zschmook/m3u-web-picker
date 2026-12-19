@@ -1,7 +1,12 @@
+import gzip
+from itertools import repeat
 from types import SimpleNamespace
 from xml.etree import ElementTree
 
+import pytest
+
 import public_epg_compat
+import sports
 from sports import guide as sports_guide
 
 
@@ -121,3 +126,40 @@ def test_install_does_not_patch_shared_provider_or_xtream_xmltv_filter():
 
     assert sports_guide._filtered_provider_xmltv is original
     assert fake_core._public_epg_compat_installed is True
+
+
+def test_filter_keeps_exact_ids_and_programmes_matched_by_display_name(tmp_path):
+    source = tmp_path / "source.xml.gz"
+    destination = tmp_path / "subset.xml.gz"
+    with gzip.open(source, "wt", encoding="utf-8") as handle:
+        handle.write("""<tv>
+  <channel id="exact"></channel>
+  <channel id="alias">
+    <display-name>Local News</display-name>
+  </channel>
+  <channel id="other"><display-name>Other</display-name></channel>
+  <programme channel="exact"><title>First</title></programme>
+  <programme channel="other"><title>Skip</title></programme>
+  <programme channel="alias">
+    <title>Second</title>
+  </programme>
+</tv>
+""")
+    counts = public_epg_compat.filter_public_epg_file(
+        source,
+        destination,
+        wanted_ids={"exact"},
+        wanted_names={"local news"},
+        normalize=_normalize,
+    )
+    assert counts == (2, 2)
+    with gzip.open(destination, "rb") as handle:
+        root = ElementTree.parse(handle).getroot()
+    assert [row.get("id") for row in root.findall("channel")] == ["exact", "alias"]
+    assert [row.findtext("title") for row in root.findall("programme")] == ["First", "Second"]
+
+
+def test_public_guide_cancellation_checks_even_lines_between_blocks():
+    lines = repeat("\n", 50_000)
+    with pytest.raises(sports.ScanCancelled):
+        list(public_epg_compat.iter_public_epg_blocks(lines, cancel_check=lambda: True))

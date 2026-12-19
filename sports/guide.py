@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
@@ -861,6 +862,53 @@ def _ordered_guide_sources(
     return ordered
 
 
+@dataclass
+class _ProviderGuide:
+    """Collect XMLTV fragments from sources in descending priority order."""
+
+    channels: list[bytes] = field(default_factory=list)
+    programmes: list[bytes] = field(default_factory=list)
+    channel_ids: set[str] = field(default_factory=set)
+    channels_with_programmes: set[str] = field(default_factory=set)
+    intervals: dict[str, list[tuple[datetime, datetime]]] = field(default_factory=dict)
+
+    def add_channels(self, fragments: list[bytes], source_ids: set[str]) -> None:
+        for fragment in fragments:
+            try:
+                element = ElementTree.fromstring(fragment)
+                channel_id = str(element.attrib.get("id", "")).strip()
+            except Exception:
+                continue
+            if channel_id and channel_id not in self.channel_ids:
+                self.channels.append(fragment)
+                self.channel_ids.add(channel_id)
+        self.channel_ids.update(source_ids)
+
+    def add_programmes(self, fragments: list[bytes], *, fallback: bool) -> None:
+        source_intervals: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
+        xmltv_default_tz = ZoneInfo("UTC")
+        for fragment in fragments:
+            channel_id, start, stop = _programme_window(fragment, xmltv_default_tz)
+            if not channel_id:
+                continue
+            if start and stop:
+                if fallback and _overlaps_higher_priority(
+                    channel_id, start, stop, self.intervals
+                ):
+                    continue
+                source_intervals[channel_id].append((start, stop))
+            elif fallback and channel_id in self.channels_with_programmes:
+                # Without a time window, we can only fill a completely empty channel.
+                continue
+            self.programmes.append(fragment)
+            self.channels_with_programmes.add(channel_id)
+
+        # Defer merging so programmes from this source never block each other
+        # when their time windows overlap.
+        for channel_id, windows in source_intervals.items():
+            self.intervals.setdefault(channel_id, []).extend(windows)
+
+
 def build_combined_xmltv(
     base_epg_path: Path | None,
     sports_xmltv: bytes,
@@ -886,12 +934,7 @@ def build_combined_xmltv(
         if str(value).strip()
     }
     attrs: dict[str, str] = {}
-    provider_channels: list[bytes] = []
-    provider_programmes: list[bytes] = []
-    supplied_channels: set[str] = set()
-    supplied_programmes: set[str] = set()
-    accepted_intervals: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
-    xmltv_default_tz = ZoneInfo("UTC")
+    provider = _ProviderGuide()
     programme_timezone = ZoneInfo(str(timezone_name or "UTC"))
 
     for source_index, source_path in enumerate(
@@ -908,43 +951,8 @@ def build_combined_xmltv(
         )
         if source_index == 0 and source_attrs:
             attrs = source_attrs
-        for fragment in channels:
-            try:
-                element = ElementTree.fromstring(fragment)
-                channel_id = str(element.attrib.get("id", "")).strip()
-            except Exception:
-                channel_id = ""
-            if channel_id and channel_id not in supplied_channels:
-                provider_channels.append(fragment)
-                supplied_channels.add(channel_id)
-        supplied_channels.update(channel_ids)
-
-        higher_priority_intervals = {
-            channel_id: list(values)
-            for channel_id, values in accepted_intervals.items()
-        }
-        source_intervals: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
-        for fragment in programmes:
-            channel_id, start, stop = _programme_window(fragment, xmltv_default_tz)
-            if not channel_id:
-                continue
-            if source_index > 0:
-                if start and stop:
-                    if _overlaps_higher_priority(
-                        channel_id,
-                        start,
-                        stop,
-                        higher_priority_intervals,
-                    ):
-                        continue
-                elif channel_id in supplied_programmes:
-                    continue
-            provider_programmes.append(fragment)
-            supplied_programmes.add(channel_id)
-            if start and stop:
-                source_intervals[channel_id].append((start, stop))
-        for channel_id, windows in source_intervals.items():
-            accepted_intervals[channel_id].extend(windows)
+        provider.add_channels(channels, channel_ids)
+        provider.add_programmes(programmes, fallback=source_index > 0)
 
     overlay_root = ElementTree.fromstring(sports_xmltv)
     sports_channels = [
@@ -971,9 +979,9 @@ def build_combined_xmltv(
     shell = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
     opening = shell[:-3] + b">" if shell.endswith(b" />") else shell.rsplit(b"</tv>", 1)[0]
     fragments = [
-        *provider_channels,
+        *provider.channels,
         *sports_channels,
-        *provider_programmes,
+        *provider.programmes,
         *sports_programmes,
     ]
     if not fragments:

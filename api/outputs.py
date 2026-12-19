@@ -1,3 +1,5 @@
+from xml.etree import ElementTree as ET
+
 from flask import Response, redirect, request, send_file
 
 import core
@@ -6,9 +8,31 @@ import network_config
 import public_epg_logos
 import sports
 from media import director, mpegts
-from . import custom_channels
-from . import movie_channels
-from xml.etree import ElementTree as ET
+from . import custom_channels, movie_channels
+from .http import no_cache, no_cache_strict
+
+
+def _playlist_target(candidates: list[str], channel: dict) -> str | None:
+    """Keep a saved stream in the export even when a background probe fails."""
+    _, target = core.availability.lookup(candidates)
+    if not candidates:
+        return None
+    return target or candidates[0] or str(channel.get("url") or "")
+
+
+def _combined_epg_response() -> Response:
+    """Merge Plex schedules into this response without rewriting the cached guide."""
+    path = core.COMBINED_EPG_PATH
+    custom_items = custom_channels.guide_items()
+    movie_items = movie_channels.guide_items()
+    if not custom_items and not movie_items:
+        return send_file(path, mimetype="application/xml", as_attachment=False, download_name="epg.xml")
+
+    root = ET.parse(path).getroot() if path.exists() else ET.Element("tv")
+    custom_channels.merge_epg(root, custom_items)
+    movie_channels.merge_epg(root, movie_items)
+    xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return Response(xml, mimetype="application/xml")
 
 
 def register_output_routes(app):
@@ -27,38 +51,33 @@ def register_output_routes(app):
         enabled_urls = {item.get("url") for item in core.manual_channel_catalog()}
         for number, channel in enumerate(core.saved_manual_guide_channels(), start=1):
             candidates = core.candidate_urls(channel, primary_channels, fallback_sets, core.channel_key)
-            available, target = core.availability.lookup(candidates)
-            # Saved lineup membership must survive a failed background probe.
-            # Clients may retain this export long after the source recovers.
-            if not candidates:
+            target = _playlist_target(candidates, channel)
+            if target is None:
                 continue
-            target = target or candidates[0]
             raw = core.apply_channel_number(channel, number)
             if not raw:
                 continue
-            key = core.channel_key(channel)
-            token = key.split(":", 1)[1] if key.startswith("manual:") else ""
-            raw[-1] = (
-                f"{base_url}/stream/channel/manual/{token}/mpegts"
-                if encoded and token else target or str(channel.get("url", "") or "")
-            )
+            kind, _, token = core.channel_key(channel).partition(":")
+            if encoded and kind == "manual" and token:
+                target = f"{base_url}/stream/channel/manual/{token}/mpegts"
+            raw[-1] = target
             lines.extend(raw)
+
         lines.extend(custom_channels.playlist_lines(base_url))
         lines.extend(movie_channels.playlist_lines(base_url))
+
         for row in sports.generated_rows(core.DB_PATH):
             candidates = core.enabled_sports_candidates(row, enabled_urls=enabled_urls)
-            available, target = core.availability.lookup(candidates)
-            if not candidates:
+            target = _playlist_target(candidates, row)
+            if target is None:
                 continue
-            target = target or candidates[0]
             raw = list(row.get("raw", []))
             if not raw:
                 continue
             number = int(row.get("assigned_number") or 0)
-            raw[-1] = (
-                f"{base_url}/stream/channel/sports/{number}/mpegts"
-                if encoded else target or str(row.get("url", "") or "")
-            )
+            if encoded:
+                target = f"{base_url}/stream/channel/sports/{number}/mpegts"
+            raw[-1] = target
             lines.extend(raw)
         return "\n".join(lines) + "\n"
 
@@ -101,21 +120,14 @@ def register_output_routes(app):
             as_attachment=False,
             download_name=f"{core.normalize_epg_id(source_id)}.xml",
         )
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-        return response
+        return no_cache_strict(response)
 
     @app.get("/sports/stream/<int:assigned_number>")
     def generated_sports_stream(assigned_number: int):
         target = sports.generated_stream_target(core.DB_PATH, assigned_number)
         if not target:
             return Response("Sports stream not found.\n", status=404, content_type="text/plain; charset=utf-8")
-        response = redirect(target, code=307)
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-        return response
+        return no_cache_strict(redirect(target, code=307))
 
     @app.get("/epg/<source_id>.xml")
     def named_epg(source_id: str):
@@ -132,30 +144,18 @@ def register_output_routes(app):
             as_attachment=False,
             download_name="sports.xml",
         )
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
         response.headers["X-M3U-Picker-Guide-Revision"] = str(int(core.SPORTS_EPG_PATH.stat().st_mtime))
-        return response
+        return no_cache_strict(response)
 
     @app.get("/epg/epg.xml")
     @app.get("/epg/combined.xml")
     def combined_epg():
         core.ensure_epg_exports_current()
-        items=custom_channels.guide_items()
-        movie_items=movie_channels.guide_items()
-        if items or movie_items:
-            root=ET.parse(core.COMBINED_EPG_PATH).getroot() if core.COMBINED_EPG_PATH.exists() else ET.Element('tv')
-            custom_channels.merge_epg(root,items)
-            movie_channels.merge_epg(root,movie_items)
-            response=Response(ET.tostring(root,encoding='utf-8',xml_declaration=True),mimetype='application/xml')
-        else:
-            response = send_file(core.COMBINED_EPG_PATH,mimetype="application/xml",as_attachment=False,download_name="epg.xml")
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-        response.headers["X-M3U-Picker-Guide-Revision"] = str(int(core.COMBINED_EPG_PATH.stat().st_mtime)) if core.COMBINED_EPG_PATH.exists() else 'custom'
-        return response
+        response = _combined_epg_response()
+        path = core.COMBINED_EPG_PATH
+        revision = str(int(path.stat().st_mtime)) if path.exists() else "custom"
+        response.headers["X-M3U-Picker-Guide-Revision"] = revision
+        return no_cache_strict(response)
 
     def with_manual_epg_logos(text: str) -> str:
         try:
@@ -167,32 +167,30 @@ def register_output_routes(app):
             # Logo enrichment is cosmetic and must never make a playlist fail.
             return text
 
-    @app.get("/playlist/channels.m3u")
-    @app.get("/playlist/custom.m3u")
-    def playlist():
+    def curated_playlist_response(*, direct: bool) -> Response:
+        """Direct exports bypass both the encoder and the director channel."""
         origin = network_config.media_origin(request.url_root)
         guide_url = origin + "/epg/epg.xml"
         with core.state_lock:
-            text = curated_playlist_text(encoded=media_pipeline.settings()["enabled"])
+            if direct:
+                text = curated_playlist_text(encoded=False)
+            else:
+                text = curated_playlist_text(encoded=media_pipeline.settings()["enabled"])
         lines = text.splitlines()
         lines[0] = f'#EXTM3U url-tvg="{guide_url}" x-tvg-url="{guide_url}"'
         text = "\n".join(lines) + "\n"
-        if director.ENABLED:
+        if not direct and director.ENABLED:
             text = director.inject_channel(text, origin)
-        text = with_manual_epg_logos(text)
-        response = Response(text, mimetype="audio/x-mpegurl")
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        return response
+        return no_cache(Response(with_manual_epg_logos(text), mimetype="audio/x-mpegurl"))
+
+    @app.get("/playlist/channels.m3u")
+    @app.get("/playlist/custom.m3u")
+    def playlist():
+        return curated_playlist_response(direct=False)
 
     @app.get("/playlist/channels.direct.m3u")
     def playlist_direct():
-        guide_url = network_config.media_origin(request.url_root) + "/epg/epg.xml"
-        with core.state_lock:
-            lines = curated_playlist_text(encoded=False).splitlines()
-        lines[0] = f'#EXTM3U url-tvg="{guide_url}" x-tvg-url="{guide_url}"'
-        response = Response(with_manual_epg_logos("\n".join(lines) + "\n"), mimetype="audio/x-mpegurl")
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        return response
+        return curated_playlist_response(direct=True)
 
     @app.get("/playlist/all.m3u")
     def playlist_all():
