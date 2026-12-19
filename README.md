@@ -132,6 +132,16 @@ Use **Settings → Devices → Discover Rokus** to find and save playback target
 
 Remote phone access currently requires Tailscale. The Guide can be installed as a PWA from its HTTPS address. Do not expose M3U Web Picker directly to the internet: it does not provide a hardened public login boundary. A remote phone sending playback to a Roku acts as the controller; the Roku receives video from Picker on the home network.
 
+## Android app
+
+**M3U TV** brings the programme guide, channel logos, and sports badges to Android 6.0 or newer.
+
+1. Download the [M3U TV APK](https://github.com/zschmook/m3u-web-picker/releases/download/v53/M3U-TV-0.2.1.apk). You can also find it under **Settings → Overview → Outputs → Android APK Download**.
+2. Open the APK on your Android device. If Android prompts you, allow app installs for the browser or file manager you opened it from, then tap **Install**.
+3. Open **M3U TV**. Enter the same-network address of your Picker server, such as `http://192.168.1.10:9999`, and tap **Connect**.
+
+Tap a channel to watch live full screen. Tap a programme to see its details, or swipe across the guide to browse upcoming shows. Tap the video to bring up **Guide**, or use Android Back to return to the schedule. See the [Android app guide](android-tv/README.md) for more details and build instructions.
+
 ## Roku app
 
 The included Roku developer app has a TV guide with category tabs, program details, direct playback, and movie pause/resume controls. It can browse IPTV, sports, and Plex custom channels; it also remains compatible with playback sent from the web guide.
