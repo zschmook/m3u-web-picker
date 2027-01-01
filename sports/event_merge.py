@@ -292,6 +292,14 @@ def _merge_schedule_api_group(
     if scored:
         _score, live_cluster = max(scored, key=lambda item: item[0])
         _merge_event_records(anchor, live_cluster)
+        # A matched XMLTV listing can carry good metadata but a late start.
+        # Keep normal kickoff offsets and the provider stop so coverage isn't cut short.
+        programme = _event_programme(anchor)
+        if isinstance(programme.get("start"), datetime) and not programme.get("is_replay"):
+            scheduled = _s._utc_instant(canonical_start)
+            listed = _s._utc_instant(programme["start"])
+            if scheduled and listed and listed - scheduled > timedelta(minutes=30):
+                anchor["epg_programme"] = {**programme, "start": canonical_start}
 
     if include_replays:
         replay_cutoff = canonical_start + _s.SCHEDULE_API_LIVE_CANDIDATE_WINDOW
